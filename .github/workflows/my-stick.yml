@@ -18,7 +18,7 @@ jobs:
         run: |
           source "$IDF_PATH/export.sh"
           idf.py --version
-          python scripts/build.py m5stack/stick-s3 --name stick-s3 --zip
+          python scripts/build.py m5stack/stick-s3 --zip
 
       - uses: actions/upload-artifact@v7
         with:
