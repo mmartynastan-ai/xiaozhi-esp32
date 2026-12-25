@@ -62,8 +62,7 @@ jobs:
           cat "$CHANGED_FILE"
 
           # Keep the full manual matrix out of environment variables.
-          python scripts/build.py --select-board m5stack/stick-s3 > "$RUNNER_TEMP/variants.json"
-
+          echo '[{"board": "m5stack/stick-s3", "name": "stick-s3", "full_name": "m5stack-stick-s3"}]' > "$RUNNER_TEMP/variants.json"
           {
             printf 'variants='
             cat "$RUNNER_TEMP/variants.json"
