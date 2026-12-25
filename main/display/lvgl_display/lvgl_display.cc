@@ -259,9 +259,11 @@ void LvglDisplay::UpdateStatusBar(bool update_all) {
             icon = levels[level_index];
         }
         DisplayLockGuard lock(this);
-        if (battery_label_ != nullptr && battery_icon_ != icon) {
+        if (battery_label_ != nullptr) {
             battery_icon_ = icon;
-            lv_label_set_text(battery_label_, battery_icon_);
+            char bat_buf[32];
+            snprintf(bat_buf, sizeof(bat_buf), "%s %d%%", battery_icon_, battery_level);
+            lv_label_set_text(battery_label_, bat_buf);
         }
 
         // Check low battery popup only when clock tick event is triggered
