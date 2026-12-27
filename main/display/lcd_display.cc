@@ -1000,7 +1000,7 @@ void LcdDisplay::SetupUI() {
 
     battery_pct_label_ = lv_label_create(right_icons);
     lv_label_set_text(battery_pct_label_, "");
-    lv_obj_set_style_text_font(battery_pct_label_, text_font, 0);
+    lv_obj_set_style_text_font(battery_pct_label_, &lv_font_montserrat_14, 0);
     lv_obj_set_style_text_color(battery_pct_label_, lvgl_theme->text_color(), 0);
     lv_obj_set_style_margin_left(battery_pct_label_, 2, 0);
 
