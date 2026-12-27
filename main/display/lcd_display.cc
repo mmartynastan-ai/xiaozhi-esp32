@@ -992,18 +992,10 @@ void LcdDisplay::SetupUI() {
     lv_obj_set_style_text_font(mute_label_, icon_font, 0);
     lv_obj_set_style_text_color(mute_label_, lvgl_theme->text_color(), 0);
 
-    battery_label_ = lv_label_create(right_icons);
+        battery_label_ = lv_label_create(right_icons);
     lv_label_set_text(battery_label_, "");
-    lv_obj_set_style_text_font(battery_label_, icon_font, 0);
+    lv_obj_set_style_text_font(battery_label_, &lv_font_montserrat_14, 0);
     lv_obj_set_style_text_color(battery_label_, lvgl_theme->text_color(), 0);
-    lv_obj_set_style_margin_left(battery_label_, lvgl_theme->spacing(2), 0);
-
-    battery_pct_label_ = lv_label_create(right_icons);
-    lv_label_set_text(battery_pct_label_, "");
-    lv_obj_set_style_text_font(battery_pct_label_, &lv_font_montserrat_14, 0);
-    lv_obj_set_style_text_color(battery_pct_label_, lvgl_theme->text_color(), 0);
-    lv_obj_set_style_margin_left(battery_pct_label_, 1, 0);
-
     
     /* Layer 2: Status bar - for center text labels */
     status_bar_ = lv_obj_create(screen);
@@ -1027,7 +1019,7 @@ void LcdDisplay::SetupUI() {
     lv_obj_add_flag(notification_label_, LV_OBJ_FLAG_HIDDEN);
 
     status_label_ = lv_label_create(status_bar_);
-    lv_obj_set_width(status_label_, 44);
+    lv_obj_set_width(status_label_, 68);
     lv_label_set_long_mode(status_label_, LV_LABEL_LONG_SCROLL_CIRCULAR);
     lv_obj_set_style_text_align(status_label_, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_set_style_text_color(status_label_, lvgl_theme->text_color(), 0);
