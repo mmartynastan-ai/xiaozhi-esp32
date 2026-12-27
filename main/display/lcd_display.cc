@@ -993,8 +993,8 @@ void LcdDisplay::SetupUI() {
     lv_obj_set_style_text_color(mute_label_, lvgl_theme->text_color(), 0);
 
     battery_label_ = lv_label_create(right_icons);
-    lv_label_set_text(battery_label_, "100%");
-    lv_obj_set_style_text_font(battery_label_, &lv_font_montserrat_14, 0);
+    lv_label_set_text(battery_label_, "");
+    lv_obj_set_style_text_font(battery_label_, icon_font, 0);
     lv_obj_set_style_text_color(battery_label_, lvgl_theme->text_color(), 0);
     
     /* Layer 2: Status bar - for center text labels */
