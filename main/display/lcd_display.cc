@@ -932,11 +932,11 @@ void LcdDisplay::SetupUI() {
 
     /* Bottom layer: emoji_box_ - centered display */
     emoji_box_ = lv_obj_create(screen);
-    lv_obj_set_size(emoji_box_, LV_HOR_RES, 168);
+    lv_obj_set_size(emoji_box_, LV_HOR_RES, 192);
     lv_obj_set_style_bg_opa(emoji_box_, LV_OPA_TRANSP, 0);
     lv_obj_set_style_pad_all(emoji_box_, 0, 0);
     lv_obj_set_style_border_width(emoji_box_, 0, 0);
-    lv_obj_align(emoji_box_, LV_ALIGN_TOP_MID, 0, 22);
+    lv_obj_align(emoji_box_, LV_ALIGN_TOP_MID, 0, 20);
 
     emoji_label_ = lv_label_create(emoji_box_);
     lv_obj_set_style_text_font(emoji_label_, large_icon_font, 0);
@@ -1000,9 +1000,9 @@ void LcdDisplay::SetupUI() {
 
     battery_pct_label_ = lv_label_create(right_icons);
     lv_label_set_text(battery_pct_label_, "");
-    lv_obj_set_style_text_font(battery_pct_label_, &lv_font_montserrat_14, 0);
+    lv_obj_set_style_text_font(battery_pct_label_, &lv_font_montserrat_12, 0);
     lv_obj_set_style_text_color(battery_pct_label_, lvgl_theme->text_color(), 0);
-    lv_obj_set_style_margin_left(battery_pct_label_, 2, 0);
+    lv_obj_set_style_margin_left(battery_pct_label_, 1, 0);
 
     
     /* Layer 2: Status bar - for center text labels */
@@ -1027,7 +1027,7 @@ void LcdDisplay::SetupUI() {
     lv_obj_add_flag(notification_label_, LV_OBJ_FLAG_HIDDEN);
 
     status_label_ = lv_label_create(status_bar_);
-    lv_obj_set_width(status_label_, LV_HOR_RES * 0.75);
+    lv_obj_set_width(status_label_, 44);
     lv_label_set_long_mode(status_label_, LV_LABEL_LONG_SCROLL_CIRCULAR);
     lv_obj_set_style_text_align(status_label_, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_set_style_text_color(status_label_, lvgl_theme->text_color(), 0);
