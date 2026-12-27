@@ -998,11 +998,11 @@ void LcdDisplay::SetupUI() {
     lv_obj_set_style_text_color(battery_label_, lvgl_theme->text_color(), 0);
     lv_obj_set_style_margin_left(battery_label_, lvgl_theme->spacing(2), 0);
 
-    lv_obj_t* pct_lbl = lv_label_create(right_icons);
-    lv_label_set_text(pct_lbl, "");
-    lv_obj_set_style_text_font(pct_lbl, text_font, 0);
-    lv_obj_set_style_text_color(pct_lbl, lvgl_theme->text_color(), 0);
-    lv_obj_set_style_margin_left(pct_lbl, 2, 0);
+    battery_pct_label_ = lv_label_create(right_icons);
+    lv_label_set_text(battery_pct_label_, "");
+    lv_obj_set_style_text_font(battery_pct_label_, text_font, 0);
+    lv_obj_set_style_text_color(battery_pct_label_, lvgl_theme->text_color(), 0);
+    lv_obj_set_style_margin_left(battery_pct_label_, 2, 0);
 
     
     /* Layer 2: Status bar - for center text labels */
