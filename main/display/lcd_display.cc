@@ -962,6 +962,7 @@ void LcdDisplay::SetupUI() {
                 lv_img_set_src(emoji_image_, gif_controller_->image_dsc());
             });
             lv_img_set_src(emoji_image_, gif_controller_->image_dsc());
+            lv_obj_center(emoji_image_);
             gif_controller_->Start();
             emotion_uses_image_ = true;
             lv_obj_remove_flag(emoji_image_, LV_OBJ_FLAG_HIDDEN);
@@ -1231,7 +1232,10 @@ bool LcdDisplay::SetEmotion(const char* emotion) {
 
     auto emoji_collection = static_cast<LvglTheme*>(current_theme_)->emoji_collection();
     auto image = emoji_collection != nullptr ? emoji_collection->GetEmojiImage(emotion) : nullptr;
-    if (image == nullptr) {
+     if (image == nullptr) {
+     if (emotion_uses_image_ && gif_controller_ && gif_controller_->IsLoaded()) {
+         return true;
+     }
         auto lvgl_theme = static_cast<LvglTheme*>(current_theme_);
         const char* utf8 = noto_emoji_get_utf8(emotion);
         const lv_font_t* emotion_font = lvgl_theme->emoji_font()->font();
