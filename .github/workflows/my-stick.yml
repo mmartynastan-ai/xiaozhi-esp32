@@ -18,8 +18,7 @@ jobs:
         run: |
           source "$IDF_PATH/export.sh"
           idf.py --version
-          echo 'CONFIG_LANGUAGE_PL_PL=y' >> sdkconfig.defaults
-          python scripts/build.py m5stack/stick-s3 --zip
+          python scripts/build.py m5stack/stick-s3 --language pl-PL --zip
 
       - uses: actions/upload-artifact@v7
         with:
