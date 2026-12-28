@@ -19,6 +19,8 @@
 #include "board.h"
 
 #define TAG "LcdDisplay"
+extern const uint8_t boot_gif_start[] asm("_binary_boot_gif_start");
+extern const uint8_t boot_gif_end[]   asm("_binary_boot_gif_end");
 
 LV_FONT_DECLARE(BUILTIN_TEXT_FONT);
 LV_FONT_DECLARE(BUILTIN_ICON_FONT);
@@ -938,14 +940,29 @@ void LcdDisplay::SetupUI() {
     lv_obj_set_style_border_width(emoji_box_, 0, 0);
     lv_obj_align(emoji_box_, LV_ALIGN_TOP_MID, 0, 20);
 
-    emoji_label_ = lv_label_create(emoji_box_);
+        emoji_label_ = lv_label_create(emoji_box_);
     lv_obj_set_style_text_font(emoji_label_, large_icon_font, 0);
     lv_obj_set_style_text_color(emoji_label_, lvgl_theme->text_color(), 0);
     lv_label_set_text(emoji_label_, MATERIAL_SYMBOLS_ROBOT_2);
+    lv_obj_add_flag(emoji_label_, LV_OBJ_FLAG_HIDDEN);
 
     emoji_image_ = lv_img_create(emoji_box_);
     lv_obj_center(emoji_image_);
-    lv_obj_add_flag(emoji_image_, LV_OBJ_FLAG_HIDDEN);
+    size_t boot_gif_size = boot_gif_end - boot_gif_start;
+    if (boot_gif_size > 0) {
+        auto boot_gif = std::make_unique<LvglGif>(boot_gif_start, boot_gif_size);
+        if (boot_gif->IsLoaded()) {
+            gif_controller_ = std::move(boot_gif);
+            gif_controller_->SetFrameCallback([this]() {
+                lv_img_set_src(emoji_image_, gif_controller_->image_dsc());
+            });
+            lv_img_set_src(emoji_image_, gif_controller_->image_dsc());
+            gif_controller_->Start();
+            emotion_uses_image_ = true;
+            lv_obj_remove_flag(emoji_image_, LV_OBJ_FLAG_HIDDEN);
+        }
+    }
+
 
     /* Middle layer: preview_image_ - centered display */
     preview_image_ = lv_image_create(screen);
