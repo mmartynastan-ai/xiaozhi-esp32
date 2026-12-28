@@ -948,9 +948,14 @@ void LcdDisplay::SetupUI() {
 
     emoji_image_ = lv_img_create(emoji_box_);
     lv_obj_center(emoji_image_);
-    size_t boot_gif_size = boot_gif_end - boot_gif_start;
+        size_t boot_gif_size = boot_gif_end - boot_gif_start;
     if (boot_gif_size > 0) {
-        auto boot_gif = std::make_unique<LvglGif>(boot_gif_start, boot_gif_size);
+        static lv_img_dsc_t boot_gif_dsc = {};
+        boot_gif_dsc.header.magic = LV_IMAGE_HEADER_MAGIC;
+        boot_gif_dsc.header.cf = LV_COLOR_FORMAT_RAW;
+        boot_gif_dsc.data_size = boot_gif_size;
+        boot_gif_dsc.data = boot_gif_start;
+        auto boot_gif = std::make_unique<LvglGif>(&boot_gif_dsc);
         if (boot_gif->IsLoaded()) {
             gif_controller_ = std::move(boot_gif);
             gif_controller_->SetFrameCallback([this]() {
@@ -962,7 +967,6 @@ void LcdDisplay::SetupUI() {
             lv_obj_remove_flag(emoji_image_, LV_OBJ_FLAG_HIDDEN);
         }
     }
-
 
     /* Middle layer: preview_image_ - centered display */
     preview_image_ = lv_image_create(screen);
