@@ -8,7 +8,13 @@
             "sdkconfig_append": [
                 "CONFIG_ESPTOOLPY_FLASHSIZE_8MB=y",
                 "CONFIG_PARTITION_TABLE_CUSTOM_FILENAME=\"partitions/v2/8m.csv\"",
-                "CONFIG_SPIRAM=y"
+                "CONFIG_SPIRAM=y",
+                "CONFIG_USE_ESP_WAKE_WORD=n",
+                "CONFIG_USE_AFE_WAKE_WORD=n",
+                "CONFIG_USE_CUSTOM_WAKE_WORD=y",
+                "CONFIG_CUSTOM_WAKE_WORD=\"nie shwi shchuk o shem o shem\"",
+                "CONFIG_CUSTOM_WAKE_WORD_DISPLAY=\"Nieświszczuk osiem osiem\"",
+                "CONFIG_CUSTOM_WAKE_WORD_THRESHOLD=25"
             ]
         }
     ]
