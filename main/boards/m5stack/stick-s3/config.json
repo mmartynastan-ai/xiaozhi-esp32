@@ -9,8 +9,6 @@
                 "CONFIG_ESPTOOLPY_FLASHSIZE_8MB=y",
                 "CONFIG_PARTITION_TABLE_CUSTOM_FILENAME=\"partitions/v2/8m.csv\"",
                 "CONFIG_SPIRAM=y",
-                "CONFIG_LANGUAGE_EN_US=n",
-                "CONFIG_LANGUAGE_PL_PL=y"
             ]
         }
     ]
