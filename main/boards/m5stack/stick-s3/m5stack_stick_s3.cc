@@ -29,6 +29,7 @@
 #include "services/gap/ble_svc_gap.h"
 #include "services/gatt/ble_svc_gatt.h"
 #include "services/dis/ble_svc_dis.h"
+#include "store/config/ble_store_config.h"
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 #include <freertos/queue.h>
@@ -36,6 +37,7 @@
 #include <cstring>
 #include <cstdio>
 #include <cstdlib>
+#include <cctype>
 #include "M5PM1.h"
 
 #define TAG "M5StackStickS3"
@@ -43,6 +45,8 @@
 static uint16_t s_ble_conn_handle = BLE_HS_CONN_HANDLE_NONE;
 static uint16_t s_hid_consumer_handle = 0;
 static uint16_t s_hid_kbd_handle = 0;
+static char s_peer_addr_str[32] = "";
+static char s_peer_device_name[48] = "Smartfon / Tablet";
 
 static const ble_uuid16_t UUID_HID_SVC       = BLE_UUID16_INIT(0x1812);
 static const ble_uuid16_t UUID_HID_INFO      = BLE_UUID16_INIT(0x2A4A);
@@ -50,6 +54,7 @@ static const ble_uuid16_t UUID_HID_MAP       = BLE_UUID16_INIT(0x2A4B);
 static const ble_uuid16_t UUID_HID_PROTO     = BLE_UUID16_INIT(0x2A4E);
 static const ble_uuid16_t UUID_HID_REPORT    = BLE_UUID16_INIT(0x2A4D);
 static const ble_uuid16_t UUID_REPORT_REF    = BLE_UUID16_INIT(0x2908);
+static const ble_uuid16_t UUID_GAP_DEV_NAME  = BLE_UUID16_INIT(0x2A00);
 
 static const uint8_t s_hid_report_map[] = {
     0x05, 0x0C, 0x09, 0x01, 0xA1, 0x01, 0x85, 0x01,
@@ -101,6 +106,18 @@ static const struct ble_gatt_svc_def s_hid_gatt_svcs[] = {
     { 0 }
 };
 
+static int PeerNameReadCb(uint16_t conn_handle, const struct ble_gatt_error* error, struct ble_gatt_attr* attr, void* arg) {
+    if (error->status == 0 && attr && attr->om) {
+        int len = OS_MBUF_PKTLEN(attr->om);
+        if (len > 0) {
+            if (len >= (int)sizeof(s_peer_device_name)) len = sizeof(s_peer_device_name) - 1;
+            os_mbuf_copydata(attr->om, 0, len, s_peer_device_name);
+            s_peer_device_name[len] = '\0';
+        }
+    }
+    return 0;
+}
+
 static int BleGapEventCb(struct ble_gap_event* event, void* arg);
 
 static void BleStartAdvertise() {
@@ -127,11 +144,28 @@ static void BleStartAdvertise() {
 }
 static int BleGapEventCb(struct ble_gap_event* event, void* arg) {
     if (event->type == BLE_GAP_EVENT_CONNECT) {
-        if (event->connect.status == 0) s_ble_conn_handle = event->connect.conn_handle;
-        else BleStartAdvertise();
+        if (event->connect.status == 0) {
+            s_ble_conn_handle = event->connect.conn_handle;
+            struct ble_gap_conn_desc desc;
+            if (ble_gap_conn_find(s_ble_conn_handle, &desc) == 0) {
+                const uint8_t* a = desc.peer_ota_addr.val;
+                snprintf(s_peer_addr_str, sizeof(s_peer_addr_str), "%02X:%02X:%02X:%02X:%02X:%02X", a[5], a[4], a[3], a[2], a[1], a[0]);
+            }
+            ble_gap_security_initiate(s_ble_conn_handle);
+            ble_gattc_read_by_uuid(s_ble_conn_handle, 1, 0xFFFF, &UUID_GAP_DEV_NAME.u, PeerNameReadCb, nullptr);
+        } else {
+            BleStartAdvertise();
+        }
     } else if (event->type == BLE_GAP_EVENT_DISCONNECT) {
         s_ble_conn_handle = BLE_HS_CONN_HANDLE_NONE;
+        s_peer_addr_str[0] = '\0';
+        snprintf(s_peer_device_name, sizeof(s_peer_device_name), "Smartfon / Tablet");
         BleStartAdvertise();
+    } else if (event->type == BLE_GAP_EVENT_REPEAT_PAIRING) {
+        struct ble_gap_conn_desc desc;
+        ble_gap_conn_find(event->repeat_pairing.conn_handle, &desc);
+        ble_store_util_delete_peer(&desc.peer_id_addr);
+        return BLE_GAP_REPEAT_PAIRING_RETRY;
     }
     return 0;
 }
@@ -143,7 +177,7 @@ static void SendBleConsumerKey(uint16_t usage) {
     if (s_ble_conn_handle == BLE_HS_CONN_HANDLE_NONE) return;
     uint8_t buf[2] = { (uint8_t)(usage & 0xFF), (uint8_t)(usage >> 8) };
     ble_gatts_notify_custom(s_ble_conn_handle, s_hid_consumer_handle, ble_hs_mbuf_from_flat(buf, 2));
-    vTaskDelay(pdMS_TO_TICKS(50));
+    vTaskDelay(pdMS_TO_TICKS(65));
     uint8_t zero[2] = {0, 0};
     ble_gatts_notify_custom(s_ble_conn_handle, s_hid_consumer_handle, ble_hs_mbuf_from_flat(zero, 2));
 }
@@ -152,9 +186,38 @@ static void SendBleKbdKey(uint8_t keycode) {
     if (s_ble_conn_handle == BLE_HS_CONN_HANDLE_NONE) return;
     uint8_t buf[8] = {0, 0, keycode, 0, 0, 0, 0, 0};
     ble_gatts_notify_custom(s_ble_conn_handle, s_hid_kbd_handle, ble_hs_mbuf_from_flat(buf, 8));
-    vTaskDelay(pdMS_TO_TICKS(50));
+    vTaskDelay(pdMS_TO_TICKS(65));
     uint8_t zero[8] = {0};
     ble_gatts_notify_custom(s_ble_conn_handle, s_hid_kbd_handle, ble_hs_mbuf_from_flat(zero, 8));
+}
+
+static const char* CharToMorse(char c) {
+    switch (toupper((unsigned char)c)) {
+        case 'A': return ".-";   case 'B': return "-..."; case 'C': return "-.-."; case 'D': return "-..";
+        case 'E': return ".";    case 'F': return "..-."; case 'G': return "--.";  case 'H': return "....";
+        case 'I': return "..";   case 'J': return ".---"; case 'K': return "-.-";  case 'L': return ".-..";
+        case 'M': return "--";   case 'N': return "-.";   case 'O': return "---";  case 'P': return ".--.";
+        case 'Q': return "--.-"; case 'R': return ".-.";  case 'S': return "...";  case 'T': return "-";
+        case 'U': return "..-";  case 'V': return "...-"; case 'W': return ".--";  case 'X': return "-..-";
+        case 'Y': return "-.--"; case 'Z': return "--..";
+        case '0': return "-----"; case '1': return ".----"; case '2': return "..---"; case '3': return "...--";
+        case '4': return "....-"; case '5': return "....."; case '6': return "-...."; case '7': return "--...";
+        case '8': return "---.."; case '9': return "----.";
+        default: return nullptr;
+    }
+}
+
+static char MorseToChar(const std::string& code) {
+    const char* table[36] = {
+        ".-","-...","-.-.","-..",".","..-.","--.","....","..",".---","-.-",".-..",
+        "--","-.","---",".--.","--.-",".-.","...","-","..-","...-",".--","-..-","-.--","--..",
+        "-----",".----","..---","...--","....-",".....","-....","--...","---..","----."
+    };
+    const char* chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+    for (int i = 0; i < 36; i++) {
+        if (code == table[i]) return chars[i];
+    }
+    return '?';
 }
 
 class Sticks3AudioCodec : public Es8311AudioCodec {
@@ -177,6 +240,14 @@ public:
 };
 class M5StackStickS3Board : public WifiBoard {
 private:
+    struct DailyAlarm {
+        bool active = false;
+        int hour = 0;
+        int minute = 0;
+        int last_triggered_yday = -1;
+        char label[24] = "ALARM";
+    };
+
     Button boot_button_;
     Button user_button_;
     LcdDisplay* display_;
@@ -185,10 +256,15 @@ private:
     rmt_channel_handle_t ir_tx_chan_ = nullptr;
     rmt_encoder_handle_t ir_copy_encoder_ = nullptr;
     lv_obj_t* flashlight_overlay_ = nullptr;
-    lv_obj_t* timer_badge_ = nullptr;
+    lv_obj_t* morse_panel_ = nullptr;
+    lv_obj_t* timer_panel_ = nullptr;
+    lv_obj_t* timer_bar_ = nullptr;
     lv_obj_t* timer_label_ = nullptr;
+    lv_obj_t* silent_banner_ = nullptr;
     esp_timer_handle_t power_save_timer_ = nullptr;
+    DailyAlarm alarms_[4];
     int64_t timer_end_us_ = 0;
+    int timer_total_sec_ = 0;
     int idle_seconds_ = 0;
     int dim_level_ = 0;
     bool silent_mode_ = false;
@@ -230,6 +306,13 @@ private:
     void InitializeBluetoothHid() {
         if (nimble_port_init() == ESP_OK) {
             ble_hs_cfg.sync_cb = BleOnSync;
+            ble_hs_cfg.sm_io_cap = BLE_SM_IO_CAP_NO_IO;
+            ble_hs_cfg.sm_bonding = 1;
+            ble_hs_cfg.sm_mitm = 0;
+            ble_hs_cfg.sm_sc = 1;
+            ble_hs_cfg.sm_our_key_dist = BLE_SM_PAIR_KEY_DIST_ENC | BLE_SM_PAIR_KEY_DIST_ID;
+            ble_hs_cfg.sm_their_key_dist = BLE_SM_PAIR_KEY_DIST_ENC | BLE_SM_PAIR_KEY_DIST_ID;
+            ble_store_config_init();
             ble_svc_gap_init();
             ble_svc_gatt_init();
             ble_svc_dis_init();
@@ -247,12 +330,65 @@ private:
         const int sr = AUDIO_OUTPUT_SAMPLE_RATE;
         std::vector<int16_t> click(sr / 30);
         int period = sr / 1800;
-        for (size_t i = 0; i < click.size(); i++) {
-            click[i] = ((i % period) < (period / 2)) ? 14000 : -14000;
-        }
+        for (size_t i = 0; i < click.size(); i++) click[i] = ((i % period) < (period / 2)) ? 14000 : -14000;
         codec->OutputData(click);
     }
+
+    void ToggleSilentMode() {
+        silent_mode_ = !silent_mode_;
+        AudioCodec* codec = GetAudioCodec();
+        DisplayLockGuard lock(display_);
+        if (silent_mode_) {
+            if (codec) { saved_vol_before_mute_ = codec->output_volume(); codec->SetOutputVolume(0); }
+            if (!silent_banner_ && display_) {
+                silent_banner_ = lv_obj_create(lv_screen_active());
+                lv_obj_set_size(silent_banner_, 131, 20);
+                lv_obj_align(silent_banner_, LV_ALIGN_BOTTOM_MID, 0, -4);
+                lv_obj_set_style_bg_color(silent_banner_, lv_color_hex(0xB00020), 0);
+                lv_obj_set_style_border_width(silent_banner_, 0, 0);
+                lv_obj_set_style_radius(silent_banner_, 6, 0);
+                lv_obj_set_style_pad_all(silent_banner_, 0, 0);
+                lv_obj_t* lbl = lv_label_create(silent_banner_);
+                lv_label_set_text(lbl, "TRYB CICHY (TEKST)");
+                lv_obj_set_style_text_color(lbl, lv_color_hex(0xFFFFFF), 0);
+                lv_obj_center(lbl);
+            }
+        } else {
+            if (silent_banner_) { lv_obj_del(silent_banner_); silent_banner_ = nullptr; }
+            if (codec) { codec->SetOutputVolume(saved_vol_before_mute_ > 10 ? saved_vol_before_mute_ : 80); }
+            PlayShortClickBeep();
+            if (display_) display_->ShowNotification("TRYB GLOSOWY AKTYWNY", 2000);
+        }
+    }
     void UpdateTimerUiAndPowerSave() {
+        time_t now_ts = time(nullptr);
+        struct tm tm_now;
+        if (localtime_r(&now_ts, &tm_now) && tm_now.tm_year > 120) {
+            for (int i = 0; i < 4; i++) {
+                if (alarms_[i].active && alarms_[i].hour == tm_now.tm_hour &&
+                    alarms_[i].minute == tm_now.tm_min && alarms_[i].last_triggered_yday != tm_now.tm_yday) {
+                    alarms_[i].last_triggered_yday = tm_now.tm_yday;
+                    std::string msg = std::string("BUDZIK: ") + alarms_[i].label;
+                    Application::GetInstance().Schedule([this, msg]() {
+                        GetBacklight()->SetBrightness(100);
+                        if (display_) display_->ShowNotification(msg.c_str(), 8000);
+                        if (!silent_mode_) {
+                            AudioCodec* codec = GetAudioCodec();
+                            const int sr = AUDIO_OUTPUT_SAMPLE_RATE;
+                            std::vector<int16_t> melody(sr / 4);
+                            int freqs[6] = { 1760, 2217, 2637, 1760, 2217, 2637 };
+                            for (int n = 0; n < 6; n++) {
+                                int period = sr / freqs[n];
+                                for (size_t k = 0; k < melody.size(); k++) melody[k] = ((k % period) < (period / 2)) ? 26000 : -26000;
+                                if (codec) codec->OutputData(melody);
+                                vTaskDelay(pdMS_TO_TICKS(80));
+                            }
+                        }
+                    });
+                }
+            }
+        }
+
         if (sos_mode_ && flashlight_overlay_ != nullptr && display_) {
             sos_phase_ = !sos_phase_;
             DisplayLockGuard lock(display_);
@@ -263,49 +399,62 @@ private:
         int64_t now = esp_timer_get_time();
         if (timer_end_us_ > 0) {
             int64_t rem_us = timer_end_us_ - now;
-            if (rem_us <= 0) {
-                timer_end_us_ = 0;
-                if (display_) {
-                    DisplayLockGuard lock(display_);
-                    if (timer_badge_) { lv_obj_del(timer_badge_); timer_badge_ = nullptr; timer_label_ = nullptr; }
+            int rem_sec = (rem_us > 0) ? (int)((rem_us + 999999LL) / 1000000LL) : 0;
+            if (display_) {
+                char buf[24];
+                snprintf(buf, sizeof(buf), "%02d:%02d", rem_sec / 60, rem_sec % 60);
+                DisplayLockGuard lock(display_);
+                if (!timer_panel_) {
+                    timer_panel_ = lv_obj_create(lv_screen_active());
+                    lv_obj_set_size(timer_panel_, 131, 24);
+                    lv_obj_align(timer_panel_, LV_ALIGN_TOP_MID, 0, 26);
+                    lv_obj_set_style_bg_color(timer_panel_, lv_color_hex(0x161622), 0);
+                    lv_obj_set_style_bg_opa(timer_panel_, LV_OPA_90, 0);
+                    lv_obj_set_style_border_width(timer_panel_, 0, 0);
+                    lv_obj_set_style_radius(timer_panel_, 6, 0);
+                    lv_obj_set_style_pad_all(timer_panel_, 2, 0);
+
+                    timer_bar_ = lv_bar_create(timer_panel_);
+                    lv_obj_set_size(timer_bar_, 78, 10);
+                    lv_obj_align(timer_bar_, LV_ALIGN_LEFT_MID, 4, 0);
+                    lv_bar_set_range(timer_bar_, 0, timer_total_sec_ > 0 ? timer_total_sec_ : 1);
+                    lv_obj_set_style_bg_color(timer_bar_, lv_color_hex(0x333344), LV_PART_MAIN);
+                    lv_obj_set_style_bg_color(timer_bar_, lv_color_hex(0xFFB347), LV_PART_INDICATOR);
+
+                    timer_label_ = lv_label_create(timer_panel_);
+                    lv_obj_align(timer_label_, LV_ALIGN_RIGHT_MID, -4, 0);
+                    lv_obj_set_style_text_color(timer_label_, lv_color_hex(0xFFFFFF), 0);
                 }
+                if (timer_bar_) lv_bar_set_value(timer_bar_, rem_sec, LV_ANIM_OFF);
+                if (timer_label_) lv_label_set_text(timer_label_, buf);
+            }
+
+            if (rem_sec <= 0) {
+                timer_end_us_ = 0;
                 Application::GetInstance().Schedule([this]() {
+                    vTaskDelay(pdMS_TO_TICKS(600));
+                    if (display_) {
+                        DisplayLockGuard lock(display_);
+                        if (timer_panel_) { lv_obj_del(timer_panel_); timer_panel_ = nullptr; timer_bar_ = nullptr; timer_label_ = nullptr; }
+                        display_->ShowNotification("00:00 KONIEC CZASU!", 5000);
+                    }
                     GetBacklight()->SetBrightness(85);
-                    if (display_) display_->ShowNotification("CZAS MINAL! PRZERWA!", 6000);
-                    AudioCodec* codec = GetAudioCodec();
-                    const int sr = AUDIO_OUTPUT_SAMPLE_RATE;
-                    std::vector<int16_t> beep(sr / 5);
-                    for (int b = 0; b < 4; b++) {
-                        int period = sr / 2200;
-                        for (size_t i = 0; i < beep.size(); i++) beep[i] = ((i % period) < (period / 2)) ? 24000 : -24000;
-                        if (codec) codec->OutputData(beep);
-                        vTaskDelay(pdMS_TO_TICKS(150));
+                    if (!silent_mode_) {
+                        AudioCodec* codec = GetAudioCodec();
+                        const int sr = AUDIO_OUTPUT_SAMPLE_RATE;
+                        std::vector<int16_t> beep(sr / 5);
+                        for (int b = 0; b < 4; b++) {
+                            int period = sr / 2200;
+                            for (size_t i = 0; i < beep.size(); i++) beep[i] = ((i % period) < (period / 2)) ? 24000 : -24000;
+                            if (codec) codec->OutputData(beep);
+                            vTaskDelay(pdMS_TO_TICKS(150));
+                        }
                     }
                 });
-            } else if (display_) {
-                int total_sec = (int)(rem_us / 1000000ULL);
-                char buf[24];
-                snprintf(buf, sizeof(buf), "TIMER %02d:%02d", total_sec / 60, total_sec % 60);
-                DisplayLockGuard lock(display_);
-                if (!timer_badge_) {
-                    timer_badge_ = lv_obj_create(lv_screen_active());
-                    lv_obj_set_size(timer_badge_, 115, 24);
-                    lv_obj_align(timer_badge_, LV_ALIGN_BOTTOM_MID, 0, -6);
-                    lv_obj_set_style_bg_color(timer_badge_, lv_color_hex(0x1E1E2E), 0);
-                    lv_obj_set_style_bg_opa(timer_badge_, LV_OPA_80, 0);
-                    lv_obj_set_style_border_color(timer_badge_, lv_color_hex(0xFFB347), 0);
-                    lv_obj_set_style_border_width(timer_badge_, 1, 0);
-                    lv_obj_set_style_radius(timer_badge_, 12, 0);
-                    lv_obj_set_style_pad_all(timer_badge_, 0, 0);
-                    timer_label_ = lv_label_create(timer_badge_);
-                    lv_obj_set_style_text_color(timer_label_, lv_color_hex(0xFFFFFF), 0);
-                    lv_obj_center(timer_label_);
-                }
-                if (timer_label_) lv_label_set_text(timer_label_, buf);
             }
         }
 
-        if (flashlight_overlay_ != nullptr) return;
+        if (flashlight_overlay_ != nullptr || morse_panel_ != nullptr) return;
         auto state = Application::GetInstance().GetDeviceState();
         if (state == kDeviceStateIdle && timer_end_us_ == 0) {
             idle_seconds_++;
@@ -473,6 +622,13 @@ private:
                 return "Uruchomiono glosna syrene lokalizacyjna!";
             });
 
+        mcp.AddTool("self.device.tryb_cichy", "Wlacza lub wylacza tryb cichy w szkole (tylko tekst na ekranie, bez glosu).",
+            PropertyList(),
+            [this](const PropertyList& props) -> ReturnValue {
+                ToggleSilentMode();
+                return silent_mode_ ? "Wlaczono tryb cichy. Odpowiadam tylko tekstem na ekranie." : "Wylaczono tryb cichy.";
+            });
+
         mcp.AddTool("self.device.latarka", "Wlacza lub wylacza latarke / lampke na ekranie. tryb: biala, ciepla, fioletowa, sos, wylacz.",
             PropertyList({ Property("tryb", kPropertyTypeString) }),
             [this](const PropertyList& props) -> ReturnValue {
@@ -510,30 +666,131 @@ private:
                 GetBacklight()->SetBrightness(100);
                 return "Wlaczono jasna biala latarke.";
             });
-        mcp.AddTool("self.device.minutnik", "Ustawia minutnik z odliczaniem na ekranie (w minutach, 0 aby anulowac).",
-            PropertyList({ Property("minuty", kPropertyTypeInteger) }),
+        mcp.AddTool("self.device.budzik",
+            "Ustawia alarm / budzik na konkretna godzine (np. godzina=17, minuta=40, etykieta='Nauka' lub 'Odpoczynek').",
+            PropertyList({
+                Property("godzina", kPropertyTypeInteger),
+                Property("minuta", kPropertyTypeInteger),
+                Property("etykieta", kPropertyTypeString)
+            }),
             [this](const PropertyList& props) -> ReturnValue {
-                int mins = props["minuty"].value<int>();
-                if (mins <= 0) {
-                    timer_end_us_ = 0;
-                    if (display_) { DisplayLockGuard lock(display_); if (timer_badge_) { lv_obj_del(timer_badge_); timer_badge_ = nullptr; timer_label_ = nullptr; } }
-                    return "Anulowano minutnik.";
-                }
-                if (mins > 120) mins = 120;
-                timer_end_us_ = esp_timer_get_time() + (int64_t)mins * 60LL * 1000000LL;
-                return "Ustawiono minutnik na " + std::to_string(mins) + " minut. Licznik odlicza na ekranie.";
+                int h = props["godzina"].value<int>();
+                int m = props["minuta"].value<int>();
+                std::string lbl = props["etykieta"].value<std::string>();
+                if (h < 0 || h > 23 || m < 0 || m > 59) return "Podaj poprawna godzine (0-23) i minute (0-59).";
+                int slot = -1;
+                for (int i = 0; i < 4; i++) { if (!alarms_[i].active) { slot = i; break; } }
+                if (slot == -1) slot = 0;
+                alarms_[slot].active = true;
+                alarms_[slot].hour = h;
+                alarms_[slot].minute = m;
+                alarms_[slot].last_triggered_yday = -1;
+                snprintf(alarms_[slot].label, sizeof(alarms_[slot].label), "%s", lbl.c_str());
+                char buf[80];
+                snprintf(buf, sizeof(buf), "Ustawiono alarm %s na %02d:%02d.", lbl.c_str(), h, m);
+                if (display_) display_->ShowNotification(buf, 3000);
+                return std::string(buf);
             });
 
-        mcp.AddTool("self.device.minutnik_status", "Sprawdza ile minut i sekund zostalo do konca minutnika.",
+        mcp.AddTool("self.device.budzik_lista",
+            "Sprawdza ustawione alarmy / budziki lub usuwa wszystkie gdy wyczysc=true.",
+            PropertyList({ Property("wyczysc", kPropertyTypeBoolean) }),
+            [this](const PropertyList& props) -> ReturnValue {
+                if (props["wyczysc"].value<bool>()) {
+                    for (int i = 0; i < 4; i++) alarms_[i].active = false;
+                    return "Usunieto wszystkie ustawione budziki.";
+                }
+                std::string res;
+                for (int i = 0; i < 4; i++) {
+                    if (alarms_[i].active) {
+                        char b[48];
+                        snprintf(b, sizeof(b), "%02d:%02d (%s), ", alarms_[i].hour, alarms_[i].minute, alarms_[i].label);
+                        res += b;
+                    }
+                }
+                return res.empty() ? "Nie masz obecnie zadnych ustawionych budzikow." : ("Aktywne alarmy: " + res);
+            });
+
+        mcp.AddTool("self.device.minutnik",
+            "Ustawia minutnik z paskiem odliczania pod paskiem statusu (czas podawaj w sekundach, np. 15 dla 15 sekund, 60 dla 1 minuty, 0 aby anulowac).",
+            PropertyList({ Property("sekundy", kPropertyTypeInteger) }),
+            [this](const PropertyList& props) -> ReturnValue {
+                int secs = props["sekundy"].value<int>();
+                if (secs <= 0) {
+                    timer_end_us_ = 0; timer_total_sec_ = 0;
+                    if (display_) { DisplayLockGuard lock(display_); if (timer_panel_) { lv_obj_del(timer_panel_); timer_panel_ = nullptr; timer_bar_ = nullptr; timer_label_ = nullptr; } }
+                    return "Anulowano minutnik.";
+                }
+                if (secs > 7200) secs = 7200;
+                timer_total_sec_ = secs;
+                timer_end_us_ = esp_timer_get_time() + (int64_t)secs * 1000000LL;
+                return "Ustawiono odliczanie na " + std::to_string(secs) + " sekund.";
+            });
+
+        mcp.AddTool("self.device.minutnik_status", "Sprawdza ile minut i sekund zostalo do konca odliczania.",
             PropertyList(),
             [this](const PropertyList& props) -> ReturnValue {
                 if (timer_end_us_ <= 0) return "Nie ma aktywnego minutnika.";
                 int64_t rem_us = timer_end_us_ - esp_timer_get_time();
-                if (rem_us <= 0) return "Minutnik wlasnie sie skonczyl.";
-                int total_sec = (int)(rem_us / 1000000LL);
+                if (rem_us <= 0) return "Odliczanie wlasnie dobieglo konca.";
+                int total_sec = (int)((rem_us + 999999LL) / 1000000LL);
                 return "Do konca zostalo " + std::to_string(total_sec / 60) + " minut i " + std::to_string(total_sec % 60) + " sekund.";
             });
 
+        mcp.AddTool("self.device.mors",
+            "Koduje lub odkodowuje wiadomosc kodem Morse'a i wyswietla wynik na ekranie. tryb: zakoduj, odkoduj, zamknij.",
+            PropertyList({
+                Property("tryb", kPropertyTypeString),
+                Property("tekst", kPropertyTypeString)
+            }),
+            [this](const PropertyList& props) -> ReturnValue {
+                std::string mode = props["tryb"].value<std::string>();
+                std::string txt = props["tekst"].value<std::string>();
+                if (mode == "zamknij" || mode == "off") {
+                    DisplayLockGuard lock(display_);
+                    if (morse_panel_) { lv_obj_del(morse_panel_); morse_panel_ = nullptr; }
+                    return "Zamknieto okno kodu Morse'a.";
+                }
+                std::string out;
+                if (mode == "odkoduj" || mode == "decode") {
+                    std::string token;
+                    for (size_t i = 0; i <= txt.size(); i++) {
+                        char c = (i < txt.size()) ? txt[i] : ' ';
+                        if (c == '.' || c == '-') token += c;
+                        else {
+                            if (!token.empty()) { out += MorseToChar(token); token.clear(); }
+                            if (c == '/') out += ' ';
+                        }
+                    }
+                } else {
+                    for (char c : txt) {
+                        if (c == ' ') out += " / ";
+                        else {
+                            const char* m = CharToMorse(c);
+                            if (m) { if (!out.empty() && out.back() != ' ') out += ' '; out += m; }
+                        }
+                    }
+                }
+                if (display_) {
+                    DisplayLockGuard lock(display_);
+                    if (!morse_panel_) {
+                        morse_panel_ = lv_obj_create(lv_screen_active());
+                        lv_obj_set_size(morse_panel_, 126, 150);
+                        lv_obj_center(morse_panel_);
+                        lv_obj_set_style_bg_color(morse_panel_, lv_color_hex(0x0F172A), 0);
+                        lv_obj_set_style_border_color(morse_panel_, lv_color_hex(0x38BDF8), 0);
+                        lv_obj_set_style_border_width(morse_panel_, 2, 0);
+                    }
+                    lv_obj_clean(morse_panel_);
+                    lv_obj_t* lbl = lv_label_create(morse_panel_);
+                    lv_obj_set_width(lbl, 114);
+                    lv_label_set_long_mode(lbl, LV_LABEL_LONG_WRAP);
+                    lv_obj_set_style_text_color(lbl, lv_color_hex(0x38BDF8), 0);
+                    lv_label_set_text(lbl, out.c_str());
+                    lv_obj_center(lbl);
+                }
+                return (mode == "odkoduj" ? "Odkodowana wiadomosc: " : "Zakodowano na ekranie: ") + out;
+            });
         mcp.AddTool("self.device.szum_relaks", "Odtwarza kojacy szum do nauki lub zasypiania przez podana liczbe sekund (od 5 do 120).",
             PropertyList({ Property("sekundy", kPropertyTypeInteger) }),
             [this](const PropertyList& props) -> ReturnValue {
@@ -565,8 +822,15 @@ private:
                 return "Poziom baterii wynosi " + std::to_string(lvl) + " procent. " + (chg ? "Urzadzenie jest teraz ladowane." : "Praca na baterii.");
             });
 
+        mcp.AddTool("self.bluetooth.status", "Sprawdza nazwe i adres urzadzenia sparowanego przez Bluetooth.",
+            PropertyList(),
+            [this](const PropertyList& props) -> ReturnValue {
+                if (s_ble_conn_handle == BLE_HS_CONN_HANDLE_NONE) return "Brak aktywnego polaczenia Bluetooth.";
+                return std::string("Polaczono przez Bluetooth z urzadzeniem ") + s_peer_device_name + " o adresie " + s_peer_addr_str;
+            });
+
         mcp.AddTool("self.bluetooth.pilot",
-            "Pilot Bluetooth do telefonu/tabletu (Nieswiszczuk). akcja: zdjecie, nagrywaj, pauza, nastepny, poprzedni, glosniej, ciszej, tiktok_nastepny, tiktok_poprzedni, tiktok_polub.",
+            "Pilot Bluetooth do telefonu/tabletu (Nieswiszczuk). akcja: zdjecie, nagrywaj, zakoncz_nagrywanie, pauza, nastepny, poprzedni, glosniej, ciszej, tiktok_nastepny, tiktok_poprzedni, tiktok_polub.",
             PropertyList({ Property("akcja", kPropertyTypeString) }),
             [this](const PropertyList& props) -> ReturnValue {
                 if (s_ble_conn_handle == BLE_HS_CONN_HANDLE_NONE) {
@@ -576,10 +840,13 @@ private:
                 if (act == "pauza" || act == "play_pause")  { SendBleConsumerKey(0x00CD); return "Przelaczono odtwarzanie/pauze."; }
                 if (act == "nastepny" || act == "next")     { SendBleConsumerKey(0x00B5); return "Nastepny utwor."; }
                 if (act == "poprzedni" || act == "prev")    { SendBleConsumerKey(0x00B6); return "Poprzedni utwor."; }
-                if (act == "zdjecie" || act == "nagrywaj" || act == "glosniej") { SendBleConsumerKey(0x00E9); return "Wykonano akcje (Zdjecie / Nagrywanie / Glosniej)."; }
+                if (act == "zdjecie" || act == "nagrywaj" || act == "zakoncz_nagrywanie" || act == "glosniej") {
+                    SendBleConsumerKey(0x00E9);
+                    return "Wyslano sygnal migawki aparatu / glosniej do " + std::string(s_peer_device_name) + ".";
+                }
                 if (act == "ciszej")                        { SendBleConsumerKey(0x00EA); return "Sciszono telefon."; }
-                if (act == "tiktok_nastepny")               { SendBleKbdKey(0x51); return "Nastepny filmik."; }
-                if (act == "tiktok_poprzedni")              { SendBleKbdKey(0x52); return "Poprzedni filmik."; }
+                if (act == "tiktok_nastepny")               { SendBleKbdKey(0x51); return "Przewinieto na kolejny filmik."; }
+                if (act == "tiktok_poprzedni")              { SendBleKbdKey(0x52); return "Przewinieto na poprzedni filmik."; }
                 if (act == "tiktok_polub")                  { SendBleKbdKey(0x2C); vTaskDelay(pdMS_TO_TICKS(80)); SendBleKbdKey(0x2C); return "Polubiono filmik."; }
                 return "Nieznana akcja pilota Bluetooth: " + act;
             });
@@ -630,10 +897,10 @@ private:
     void InitializeButtons() {
         boot_button_.OnClick([this]() {
             idle_seconds_ = 0; dim_level_ = 0; sos_mode_ = false;
-            if (flashlight_overlay_) {
+            if (flashlight_overlay_ || morse_panel_) {
                 DisplayLockGuard lock(display_);
-                lv_obj_del(flashlight_overlay_);
-                flashlight_overlay_ = nullptr;
+                if (flashlight_overlay_) { lv_obj_del(flashlight_overlay_); flashlight_overlay_ = nullptr; }
+                if (morse_panel_) { lv_obj_del(morse_panel_); morse_panel_ = nullptr; }
                 GetBacklight()->SetBrightness(75);
                 return;
             }
@@ -679,18 +946,8 @@ private:
             }
         });
 
-        user_button_.OnLongPress([this]() {
-            silent_mode_ = !silent_mode_;
-            AudioCodec* codec = GetAudioCodec();
-            if (silent_mode_) {
-                if (codec) { saved_vol_before_mute_ = codec->output_volume(); codec->SetOutputVolume(0); }
-                if (display_) display_->ShowNotification("TRYB CICHY WLACZONY", 2500);
-            } else {
-                if (codec) { codec->SetOutputVolume(saved_vol_before_mute_ > 10 ? saved_vol_before_mute_ : 80); }
-                PlayShortClickBeep();
-                if (display_) display_->ShowNotification("TRYB CICHY WYLACZONY", 2500);
-            }
-        });
+        user_button_.OnLongPress([this]() { ToggleSilentMode(); });
+        user_button_.OnMultipleClick([this]() { ToggleSilentMode(); }, 3);
     }
 
 public:
