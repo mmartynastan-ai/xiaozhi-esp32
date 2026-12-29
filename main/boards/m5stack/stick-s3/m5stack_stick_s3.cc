@@ -52,14 +52,14 @@ static const uint8_t s_hid_report_desc[] = {
 
 static void BtHiddCallback(esp_hidd_cb_event_t event, esp_hidd_cb_param_t *param) {
     if (event == ESP_HIDD_INIT_EVT) {
-        esp_hid_app_param_t app_param = {};
+        esp_hidd_app_param_t app_param = {};
         app_param.name = "Voltar Nieswiszczuk 88";
         app_param.description = "AI Smart Remote";
         app_param.provider = "Voltar Industries";
         app_param.subclass = ESP_HID_CLASS_KBD;
         app_param.desc_list = (uint8_t*)s_hid_report_desc;
         app_param.desc_list_len = sizeof(s_hid_report_desc);
-        esp_hid_qos_param_t qos = {};
+        esp_hidd_qos_param_t qos = {};
         esp_bt_hid_device_register_app(&app_param, &qos, &qos);
     } else if (event == ESP_HIDD_OPEN_EVT) {
         s_bt_hid_connected = true;
@@ -141,7 +141,7 @@ private:
             if (esp_bluedroid_init() != ESP_OK) return;
             if (esp_bluedroid_enable() != ESP_OK) return;
         }
-        esp_bt_dev_set_device_name("Voltar Nieswiszczuk 88");
+        esp_bt_gap_set_device_name("Voltar Nieswiszczuk 88");
         esp_bt_hid_device_register_callback(BtHiddCallback);
         esp_bt_hid_device_init();
         esp_bt_gap_set_scan_mode(ESP_BT_CONNECTABLE, ESP_BT_GENERAL_DISCOVERABLE);
