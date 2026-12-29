@@ -1050,7 +1050,7 @@ config WAKE_WORD_DISPLAY_NAME
 
 config WAKE_WORD_MODEL_ID
     string "Wake word model id for the startup hint"
-        default "Nieświszczuk osiem osiem"
+        default ""
     help
         Id of the wake-word model the display name belongs to. The startup
         hint shows the configured phrase only while this model is the one
@@ -1060,7 +1060,7 @@ config WAKE_WORD_MODEL_ID
 
 config CUSTOM_WAKE_WORD_DISPLAY
     string "Custom Wake Word Display"
-    default "小土豆"
+    default "Nieświszczuk osiem osiem"
     depends on USE_CUSTOM_WAKE_WORD
     help
         Greeting sent to the server after wake word detection
