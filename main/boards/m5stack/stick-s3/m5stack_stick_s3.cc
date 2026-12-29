@@ -17,8 +17,15 @@
 #include <esp_lcd_panel_ops.h>
 #include <driver/spi_common.h>
 #include <esp_log.h>
+#include <esp_timer.h>
 #include <nvs.h>
 #include <wifi_manager.h>
+#include <lvgl.h>
+#include <esp_bt.h>
+#include <esp_bt_main.h>
+#include <esp_gap_bt_api.h>
+#include <esp_bt_device.h>
+#include <esp_hidd_api.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 #include <freertos/queue.h>
@@ -27,6 +34,39 @@
 #include "M5PM1.h"
 
 #define TAG "M5StackStickS3"
+
+static bool s_bt_hid_connected = false;
+
+static const uint8_t s_hid_report_desc[] = {
+    0x05, 0x01, 0x09, 0x06, 0xA1, 0x01, 0x85, 0x01,
+    0x05, 0x07, 0x19, 0xE0, 0x29, 0xE7, 0x15, 0x00, 0x25, 0x01,
+    0x75, 0x01, 0x95, 0x08, 0x81, 0x02, 0x95, 0x01, 0x75, 0x08, 0x81, 0x01,
+    0x95, 0x06, 0x75, 0x08, 0x15, 0x00, 0x25, 0x65, 0x05, 0x07, 0x19, 0x00, 0x29, 0x65, 0x81, 0x00,
+    0xC0,
+    0x05, 0x0C, 0x09, 0x01, 0xA1, 0x01, 0x85, 0x02,
+    0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x08,
+    0x09, 0xCD, 0x09, 0xB5, 0x09, 0xB6, 0x09, 0xE9,
+    0x09, 0xEA, 0x09, 0xE2, 0x09, 0x40, 0x09, 0x30,
+    0x81, 0x02, 0xC0
+};
+
+static void BtHiddCallback(esp_hidd_cb_event_t event, esp_hidd_cb_param_t *param) {
+    if (event == ESP_HIDD_INIT_EVT) {
+        esp_hid_app_param_t app_param = {};
+        app_param.name = "Voltar Nieswiszczuk 88";
+        app_param.description = "AI Smart Remote";
+        app_param.provider = "Voltar Industries";
+        app_param.subclass = ESP_HID_CLASS_KBD;
+        app_param.desc_list = (uint8_t*)s_hid_report_desc;
+        app_param.desc_list_len = sizeof(s_hid_report_desc);
+        esp_hid_qos_param_t qos = {};
+        esp_bt_hid_device_register_app(&app_param, &qos, &qos);
+    } else if (event == ESP_HIDD_OPEN_EVT) {
+        s_bt_hid_connected = true;
+    } else if (event == ESP_HIDD_CLOSE_EVT) {
+        s_bt_hid_connected = false;
+    }
+}
 
 class Sticks3AudioCodec : public Es8311AudioCodec {
 public:
@@ -39,16 +79,13 @@ public:
     virtual void SetOutputVolume(int volume) override {
         if (volume > 100) volume = 100;
         if (volume < 0) volume = 0;
-
-        int scaled_volume = (int)(volume * 0.92f + 0.5f);
+        int scaled_volume = (int)(volume * 0.95f + 0.5f);
         Es8311AudioCodec::SetOutputVolume(scaled_volume);
         output_volume_ = volume;
-
         Settings settings("audio", true);
         settings.SetInt("output_volume", volume);
     }
 };
-
 class M5StackStickS3Board : public WifiBoard {
 private:
     Button boot_button_;
@@ -58,6 +95,10 @@ private:
     M5PM1* pmic_;
     rmt_channel_handle_t ir_tx_chan_ = nullptr;
     rmt_encoder_handle_t ir_copy_encoder_ = nullptr;
+    lv_obj_t* flashlight_overlay_ = nullptr;
+    esp_timer_handle_t power_save_timer_ = nullptr;
+    int idle_seconds_ = 0;
+    bool dimmed_ = false;
 
     void InitializeI2c() {
         i2c_master_bus_config_t i2c_bus_cfg = {
@@ -68,15 +109,12 @@ private:
             .glitch_ignore_cnt = 7,
             .intr_priority = 0,
             .trans_queue_depth = 0,
-            .flags = {
-                .enable_internal_pullup = 1,
-            },
+            .flags = { .enable_internal_pullup = 1 },
         };
         ESP_ERROR_CHECK(i2c_new_master_bus(&i2c_bus_cfg, &i2c_bus_));
     }
 
     void InitializePm1() {
-        ESP_LOGI(TAG, "M5Stack PMIC Init.");
         pmic_ = new M5PM1();
         pmic_->begin(i2c_bus_, M5PM1_DEFAULT_ADDR);
         pmic_->setChargeEnable(true);
@@ -92,6 +130,67 @@ private:
         pmic_->setDoubleOffDisable(false);
         vTaskDelay(pdMS_TO_TICKS(20));
     }
+
+    void InitializeBluetoothHid() {
+        if (esp_bt_controller_get_status() == ESP_BT_CONTROLLER_STATUS_IDLE) {
+            esp_bt_controller_config_t bt_cfg = BT_CONTROLLER_INIT_CONFIG_DEFAULT();
+            if (esp_bt_controller_init(&bt_cfg) != ESP_OK) return;
+            if (esp_bt_controller_enable(ESP_BT_MODE_BTDM) != ESP_OK) return;
+        }
+        if (esp_bluedroid_get_status() == ESP_BLUEDROID_STATUS_UNINITIALIZED) {
+            if (esp_bluedroid_init() != ESP_OK) return;
+            if (esp_bluedroid_enable() != ESP_OK) return;
+        }
+        esp_bt_dev_set_device_name("Voltar Nieswiszczuk 88");
+        esp_bt_hid_device_register_callback(BtHiddCallback);
+        esp_bt_hid_device_init();
+        esp_bt_gap_set_scan_mode(ESP_BT_CONNECTABLE, ESP_BT_GENERAL_DISCOVERABLE);
+    }
+
+    void SendHidKey(uint8_t keycode) {
+        uint8_t rep[8] = {0, 0, keycode, 0, 0, 0, 0, 0};
+        esp_bt_hid_device_send_report(ESP_HIDD_REPORT_TYPE_INTRDATA, 1, sizeof(rep), rep);
+        vTaskDelay(pdMS_TO_TICKS(45));
+        uint8_t rel[8] = {0};
+        esp_bt_hid_device_send_report(ESP_HIDD_REPORT_TYPE_INTRDATA, 1, sizeof(rel), rel);
+    }
+
+    void SendHidConsumer(uint8_t mask) {
+        esp_bt_hid_device_send_report(ESP_HIDD_REPORT_TYPE_INTRDATA, 2, 1, &mask);
+        vTaskDelay(pdMS_TO_TICKS(45));
+        uint8_t rel = 0;
+        esp_bt_hid_device_send_report(ESP_HIDD_REPORT_TYPE_INTRDATA, 2, 1, &rel);
+    }
+
+    void InitializePowerSave() {
+        esp_timer_create_args_t timer_args = {
+            .callback = [](void* arg) {
+                auto* self = static_cast<M5StackStickS3Board*>(arg);
+                if (self->flashlight_overlay_ != nullptr) return;
+                auto state = Application::GetInstance().GetDeviceState();
+                if (state == kDeviceStateIdle) {
+                    self->idle_seconds_++;
+                    if (self->idle_seconds_ >= 25 && !self->dimmed_) {
+                        self->dimmed_ = true;
+                        self->GetBacklight()->SetBrightness(15);
+                    }
+                } else {
+                    self->idle_seconds_ = 0;
+                    if (self->dimmed_) {
+                        self->dimmed_ = false;
+                        self->GetBacklight()->SetBrightness(75);
+                    }
+                }
+            },
+            .arg = this,
+            .dispatch_method = ESP_TIMER_TASK,
+            .name = "power_save"
+        };
+        if (esp_timer_create(&timer_args, &power_save_timer_) == ESP_OK) {
+            esp_timer_start_periodic(power_save_timer_, 1000000);
+        }
+    }
+
     void InitializeIrTx() {
         rmt_tx_channel_config_t tx_cfg = {
             .gpio_num = IR_TX_GPIO,
@@ -111,7 +210,6 @@ private:
             rmt_copy_encoder_config_t copy_cfg = {};
             rmt_new_copy_encoder(&copy_cfg, &ir_copy_encoder_);
             rmt_enable(ir_tx_chan_);
-            ESP_LOGI(TAG, "IR TX initialized on GPIO %d", IR_TX_GPIO);
         }
     }
 
@@ -119,9 +217,7 @@ private:
         if (!ir_tx_chan_ || !ir_copy_encoder_ || symbols.empty()) return false;
         rmt_transmit_config_t tx_config = { .loop_count = 0 };
         if (rmt_transmit(ir_tx_chan_, ir_copy_encoder_, symbols.data(),
-                         symbols.size() * sizeof(rmt_symbol_word_t), &tx_config) != ESP_OK) {
-            return false;
-        }
+                         symbols.size() * sizeof(rmt_symbol_word_t), &tx_config) != ESP_OK) return false;
         rmt_tx_wait_all_done(ir_tx_chan_, pdMS_TO_TICKS(500));
         return true;
     }
@@ -161,10 +257,7 @@ private:
         rmt_enable(rx_chan);
 
         std::vector<rmt_symbol_word_t> rx_buf(256);
-        rmt_receive_config_t recv_cfg = {
-            .signal_range_min_ns = 1250,
-            .signal_range_max_ns = 12000000,
-        };
+        rmt_receive_config_t recv_cfg = { .signal_range_min_ns = 1250, .signal_range_max_ns = 12000000 };
         rmt_receive(rx_chan, rx_buf.data(), rx_buf.size() * sizeof(rmt_symbol_word_t), &recv_cfg);
 
         rmt_rx_done_event_data_t rx_data;
@@ -175,7 +268,6 @@ private:
         vQueueDelete(rx_queue);
 
         if (!received || rx_data.num_symbols < 6) return false;
-
         for (size_t i = 0; i < rx_data.num_symbols; i++) {
             rx_buf[i].level0 = !rx_buf[i].level0;
             rx_buf[i].level1 = !rx_buf[i].level1;
@@ -184,8 +276,7 @@ private:
         nvs_handle_t nvs;
         if (nvs_open("ir_codes", NVS_READWRITE, &nvs) != ESP_OK) return false;
         std::string key = button_name.substr(0, 15);
-        esp_err_t err = nvs_set_blob(nvs, key.c_str(), rx_buf.data(),
-                                     rx_data.num_symbols * sizeof(rmt_symbol_word_t));
+        esp_err_t err = nvs_set_blob(nvs, key.c_str(), rx_buf.data(), rx_data.num_symbols * sizeof(rmt_symbol_word_t));
         nvs_commit(nvs);
         nvs_close(nvs);
         return err == ESP_OK;
@@ -209,62 +300,116 @@ private:
         auto& mcp = McpServer::GetInstance();
 
         mcp.AddTool("self.ir.learn",
-            "Zapisz przycisk z dowolnego domowego pilota (TV, klimatyzacja, dekoder). "
-            "Nazwy np.: tv_power, tv_vol_up, tv_vol_down, tv_ch_up, tv_ch_down, ac_on, ac_off, ac_cooler, ac_warmer. "
-            "Po wywolaniu uzytkownik ma 8 sekund na nacisniecie przycisku na pilocie w strone urzadzenia.",
-            PropertyList({
-                Property("button_name", kPropertyTypeString)
-            }),
+            "Zapisz przycisk z dowolnego pilota (TV, klimatyzacja, dekoder): tv_power, tv_vol_up, tv_vol_down, tv_ch_up, tv_ch_down, ac_on, ac_off, ac_cooler, ac_warmer, num_0..num_9.",
+            PropertyList({ Property("button_name", kPropertyTypeString) }),
             [this](const PropertyList& props) -> ReturnValue {
                 std::string name = props["button_name"].value<std::string>();
                 if (display_) display_->ShowNotification("Skieruj pilot i kliknij...", 8000);
                 bool ok = LearnAndSaveIr(name);
                 if (display_) display_->ShowNotification(ok ? "Zapisano pilot!" : "Nie wykryto IR", 2500);
-                return ok ? ("Zapisano kod podczerwieni dla przycisku: " + name)
-                          : "Nie udalo sie odebrac sygnalu z pilota w ciagu 8 sekund. Sprobuj ponownie blizej urzadzenia.";
+                return ok ? ("Zapisano kod podczerwieni dla: " + name) : "Nie odebrano sygnalu z pilota w 8 sekund.";
             });
 
         mcp.AddTool("self.ir.send",
-            "Wyslij sygnal podczerwieni IR do telewizora lub klimatyzacji. "
-            "Uzyj zapisanej nazwy przycisku (np. tv_power, tv_vol_up, tv_vol_down, tv_ch_up, tv_ch_down, ac_on, ac_off, ac_cooler, ac_warmer).",
-            PropertyList({
-                Property("button_name", kPropertyTypeString)
-            }),
+            "Wyslij zapisany sygnal podczerwieni IR do TV lub klimatyzacji (np. tv_power, tv_vol_up, tv_vol_down, tv_ch_up, tv_ch_down, ac_on, ac_off, ac_cooler, ac_warmer, num_0..num_9).",
+            PropertyList({ Property("button_name", kPropertyTypeString) }),
             [this](const PropertyList& props) -> ReturnValue {
                 std::string name = props["button_name"].value<std::string>();
-                if (SendSavedIr(name)) {
-                    return "Wyslano zapisany sygnal podczerwieni: " + name;
-                }
-                if (name == "tv_power")   { SendNecIr(0xFB04, 0xF708); return "Wyslano kod wlacz/wylacz TV (NEC)."; }
-                if (name == "tv_vol_up")  { SendNecIr(0xFB04, 0xFD02); return "Podglosniono TV (NEC)."; }
-                if (name == "tv_vol_down"){ SendNecIr(0xFB04, 0xFC03); return "Sciszono TV (NEC)."; }
-                if (name == "tv_ch_up")   { SendNecIr(0xFB04, 0xFF00); return "Przelaczono kanal w gore (NEC)."; }
-                if (name == "tv_ch_down") { SendNecIr(0xFB04, 0xFE01); return "Przelaczono kanal w dol (NEC)."; }
-                return "Przycisk " + name + " nie jest jeszcze nauczony. Powiedz: Naucz sie przycisku " + name;
+                if (SendSavedIr(name)) return "Wyslano zapisany sygnal IR: " + name;
+                if (name == "tv_power")   { SendNecIr(0xFB04, 0xF708); return "Wyslano tv_power (NEC)."; }
+                if (name == "tv_vol_up")  { SendNecIr(0xFB04, 0xFD02); return "Wyslano tv_vol_up (NEC)."; }
+                if (name == "tv_vol_down"){ SendNecIr(0xFB04, 0xFC03); return "Wyslano tv_vol_down (NEC)."; }
+                if (name == "tv_ch_up")   { SendNecIr(0xFB04, 0xFF00); return "Wyslano tv_ch_up (NEC)."; }
+                if (name == "tv_ch_down") { SendNecIr(0xFB04, 0xFE01); return "Wyslano tv_ch_down (NEC)."; }
+                return "Przycisk " + name + " nie jest jeszcze nauczony.";
             });
 
         mcp.AddTool("self.device.find_me",
-            "Uruchamia glosny sygnal dzwiekowy i blyskanie ekranu, aby znalezc zagubione urzadzenie w pokoju.",
+            "Uruchamia bardzo glosna 8-sekundowa syrene alarmowa 100% i blyskanie ekranu, aby znalezc zagubione urzadzenie.",
             PropertyList(),
             [this](const PropertyList& props) -> ReturnValue {
                 auto& app = Application::GetInstance();
-                app.Schedule([this, &app]() {
-                    if (display_) display_->ShowNotification("TUTAJ JESTEM!", 5000);
-                    for (int i = 0; i < 4; i++) {
-                        GetBacklight()->SetBrightness(100);
-                        app.PlaySound(Lang::Sounds::OGG_POPUP);
-                        vTaskDelay(pdMS_TO_TICKS(350));
-                        GetBacklight()->SetBrightness(15);
-                        vTaskDelay(pdMS_TO_TICKS(250));
+                app.Schedule([this]() {
+                    AudioCodec* codec = GetAudioCodec();
+                    int prev_vol = codec ? codec->output_volume() : 80;
+                    if (codec) {
+                        codec->SetOutputVolume(100);
+                        codec->AudioCodec::SetOutputVolume(100);
                     }
-                    GetBacklight()->SetBrightness(70);
+                    if (display_) display_->ShowNotification("ALARM! TUTAJ JESTEM!", 8000);
+
+                    const int sr = AUDIO_OUTPUT_SAMPLE_RATE;
+                    std::vector<int16_t> tone(sr / 4);
+                    for (int cycle = 0; cycle < 16; cycle++) {
+                        GetBacklight()->SetBrightness((cycle % 2 == 0) ? 100 : 10);
+                        int freq = (cycle % 2 == 0) ? 2600 : 3300;
+                        int period = sr / freq;
+                        for (size_t i = 0; i < tone.size(); i++) {
+                            tone[i] = ((i % period) < (period / 2)) ? 28000 : -28000;
+                        }
+                        if (codec) codec->OutputData(tone);
+                    }
+
+                    GetBacklight()->SetBrightness(75);
+                    if (codec) codec->SetOutputVolume(prev_vol);
                 });
-                return "Uruchomiono sygnal lokalizacyjny!";
+                return "Uruchomiono glosna syrene lokalizacyjna!";
+            });
+
+        mcp.AddTool("self.device.flashlight",
+            "Wlacza lub wylacza latarke / ciepla lampke nocna na ekranie. Tryby: white (jasna latarka), warm (ciepla lampka do czytania), off (wylacz).",
+            PropertyList({ Property("mode", kPropertyTypeString) }),
+            [this](const PropertyList& props) -> ReturnValue {
+                std::string mode = props["mode"].value<std::string>();
+                DisplayLockGuard lock(display_);
+                if (mode == "off") {
+                    if (flashlight_overlay_) {
+                        lv_obj_del(flashlight_overlay_);
+                        flashlight_overlay_ = nullptr;
+                    }
+                    GetBacklight()->SetBrightness(75);
+                    return "Wylaczono latarke.";
+                }
+                if (!flashlight_overlay_) {
+                    flashlight_overlay_ = lv_obj_create(lv_screen_active());
+                    lv_obj_set_size(flashlight_overlay_, LV_HOR_RES, LV_VER_RES);
+                    lv_obj_set_style_radius(flashlight_overlay_, 0, 0);
+                    lv_obj_set_style_border_width(flashlight_overlay_, 0, 0);
+                }
+                if (mode == "warm") {
+                    lv_obj_set_style_bg_color(flashlight_overlay_, lv_color_hex(0xFFB347), 0);
+                    GetBacklight()->SetBrightness(85);
+                    return "Wlaczono ciepla bursztynowa lampke nocna.";
+                }
+                lv_obj_set_style_bg_color(flashlight_overlay_, lv_color_hex(0xFFFFFF), 0);
+                GetBacklight()->SetBrightness(100);
+                return "Wlaczono jasna biala latarke.";
+            });
+
+        mcp.AddTool("self.bt.remote",
+            "Steruje sparowanym smartfonem lub tabletem (iPhone, Android, iPad) przez Bluetooth: "
+            "photo (zdjecie / nagrywanie wideo), play_pause (Spotify/YouTube), next (nastepny utwor), "
+            "prev (poprzedni utwor), vol_up, vol_down, tiktok_next (kolejna rolka), tiktok_prev (poprzednia rolka).",
+            PropertyList({ Property("action", kPropertyTypeString) }),
+            [this](const PropertyList& props) -> ReturnValue {
+                if (!s_bt_hid_connected) {
+                    return "Telefon nie jest polaczony przez Bluetooth. Polacz w ustawieniach telefonu z Voltar Nieswiszczuk 88.";
+                }
+                std::string act = props["action"].value<std::string>();
+                if (act == "play_pause") { SendHidConsumer(0x01); return "Przelaczono odtwarzanie/pauze."; }
+                if (act == "next")       { SendHidConsumer(0x02); return "Przelaczono na nastepny utwor."; }
+                if (act == "prev")       { SendHidConsumer(0x04); return "Przelaczono na poprzedni utwor."; }
+                if (act == "photo" || act == "record" || act == "vol_up") {
+                    SendHidConsumer(0x08);
+                    return "Wyslano sygnal spustu aparatu / glosniej.";
+                }
+                if (act == "vol_down")   { SendHidConsumer(0x10); return "Sciszono telefon."; }
+                if (act == "tiktok_next"){ SendHidKey(0x51); return "Przewinieto na kolejna rolke."; }
+                if (act == "tiktok_prev"){ SendHidKey(0x52); return "Przewinieto na poprzednia rolke."; }
+                return "Nieznana akcja Bluetooth: " + act;
             });
     }
-
     void InitializeSpi() {
-        ESP_LOGI(TAG, "Initialize SPI bus");
         spi_bus_config_t buscfg = {};
         buscfg.mosi_io_num = DISPLAY_MOSI_PIN;
         buscfg.miso_io_num = GPIO_NUM_NC;
@@ -276,10 +421,8 @@ private:
     }
 
     void InitializeLcdDisplay() {
-        ESP_LOGI(TAG, "Initialize LCD Display");
         esp_lcd_panel_io_handle_t panel_io = nullptr;
         esp_lcd_panel_handle_t panel = nullptr;
-
         esp_lcd_panel_io_spi_config_t io_config = {};
         io_config.cs_gpio_num = DISPLAY_CS_PIN;
         io_config.dc_gpio_num = DISPLAY_DC_PIN;
@@ -311,6 +454,13 @@ private:
 
     void InitializeButtons() {
         boot_button_.OnClick([this]() {
+            if (flashlight_overlay_) {
+                DisplayLockGuard lock(display_);
+                lv_obj_del(flashlight_overlay_);
+                flashlight_overlay_ = nullptr;
+                GetBacklight()->SetBrightness(75);
+                return;
+            }
             auto& app = Application::GetInstance();
             if (app.GetDeviceState() == kDeviceStateStarting && !WifiManager::GetInstance().IsConnected()) {
                 EnterWifiConfigMode();
@@ -319,10 +469,15 @@ private:
         });
 
         user_button_.OnClick([this]() {
+            if (s_bt_hid_connected) {
+                SendHidConsumer(0x08);
+                if (display_) display_->ShowNotification("BT: Zdjecie / Klik!", 1500);
+                return;
+            }
             AudioCodec* codec = GetAudioCodec();
             if (codec) {
-                codec->SetOutputVolume(80);
-                codec->AudioCodec::SetOutputVolume(80);
+                codec->SetOutputVolume(85);
+                codec->AudioCodec::SetOutputVolume(85);
             }
         });
     }
@@ -337,33 +492,24 @@ public:
         InitializeI2c();
         InitializePm1();
         InitializeIrTx();
+        InitializeBluetoothHid();
         InitializeSpi();
         InitializeLcdDisplay();
         InitializeButtons();
         InitializeTools();
-        GetBacklight()->SetBrightness(70);
+        InitializePowerSave();
+        GetBacklight()->SetBrightness(75);
     }
 
     virtual AudioCodec* GetAudioCodec() override {
         static Sticks3AudioCodec audio_codec(
-            i2c_bus_,
-            I2C_NUM_0,
-            AUDIO_INPUT_SAMPLE_RATE,
-            AUDIO_OUTPUT_SAMPLE_RATE,
-            AUDIO_I2S_GPIO_MCLK,
-            AUDIO_I2S_GPIO_BCLK,
-            AUDIO_I2S_GPIO_WS,
-            AUDIO_I2S_GPIO_DOUT,
-            AUDIO_I2S_GPIO_DIN,
-            AUDIO_CODEC_GPIO_PA,
-            AUDIO_CODEC_ES8311_ADDR,
-            false);
+            i2c_bus_, I2C_NUM_0, AUDIO_INPUT_SAMPLE_RATE, AUDIO_OUTPUT_SAMPLE_RATE,
+            AUDIO_I2S_GPIO_MCLK, AUDIO_I2S_GPIO_BCLK, AUDIO_I2S_GPIO_WS, AUDIO_I2S_GPIO_DOUT, AUDIO_I2S_GPIO_DIN,
+            AUDIO_CODEC_GPIO_PA, AUDIO_CODEC_ES8311_ADDR, false);
         return &audio_codec;
     }
 
-    virtual Display* GetDisplay() override {
-        return display_;
-    }
+    virtual Display* GetDisplay() override { return display_; }
 
     virtual Backlight* GetBacklight() override {
         static PwmBacklight backlight(DISPLAY_BACKLIGHT_PIN, DISPLAY_BACKLIGHT_OUTPUT_INVERT);
