@@ -21,11 +21,13 @@
 #include <nvs.h>
 #include <wifi_manager.h>
 #include <lvgl.h>
-#include <esp_bt.h>
-#include <esp_bt_main.h>
-#include <esp_gap_bt_api.h>
-#include <esp_bt_device.h>
-#include <esp_hidd_api.h>
+#include "nimble/nimble_port.h"
+#include "nimble/nimble_port_freertos.h"
+#include "host/ble_hs.h"
+#include "host/util/util.h"
+#include "services/gap/ble_svc_gap.h"
+#include "services/gatt/ble_svc_gatt.h"
+#include "services/dis/ble_svc_dis.h"
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 #include <freertos/queue.h>
@@ -35,37 +37,129 @@
 
 #define TAG "M5StackStickS3"
 
-static bool s_bt_hid_connected = false;
+static uint16_t s_ble_conn_handle = BLE_HS_CONN_HANDLE_NONE;
+static uint16_t s_hid_consumer_handle = 0;
+static uint16_t s_hid_kbd_handle = 0;
 
-static const uint8_t s_hid_report_desc[] = {
-    0x05, 0x01, 0x09, 0x06, 0xA1, 0x01, 0x85, 0x01,
+static const uint8_t s_hid_report_map[] = {
+    0x05, 0x0C, 0x09, 0x01, 0xA1, 0x01, 0x85, 0x01,
+    0x15, 0x00, 0x26, 0xFF, 0x03, 0x19, 0x00, 0x2A, 0xFF, 0x03,
+    0x75, 0x10, 0x95, 0x01, 0x81, 0x00, 0xC0,
+    0x05, 0x01, 0x09, 0x06, 0xA1, 0x01, 0x85, 0x02,
     0x05, 0x07, 0x19, 0xE0, 0x29, 0xE7, 0x15, 0x00, 0x25, 0x01,
     0x75, 0x01, 0x95, 0x08, 0x81, 0x02, 0x95, 0x01, 0x75, 0x08, 0x81, 0x01,
-    0x95, 0x06, 0x75, 0x08, 0x15, 0x00, 0x25, 0x65, 0x05, 0x07, 0x19, 0x00, 0x29, 0x65, 0x81, 0x00,
-    0xC0,
-    0x05, 0x0C, 0x09, 0x01, 0xA1, 0x01, 0x85, 0x02,
-    0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x08,
-    0x09, 0xCD, 0x09, 0xB5, 0x09, 0xB6, 0x09, 0xE9,
-    0x09, 0xEA, 0x09, 0xE2, 0x09, 0x40, 0x09, 0x30,
-    0x81, 0x02, 0xC0
+    0x95, 0x06, 0x75, 0x08, 0x15, 0x00, 0x25, 0x65, 0x05, 0x07,
+    0x19, 0x00, 0x29, 0x65, 0x81, 0x00, 0xC0
 };
 
-static void BtHiddCallback(esp_hidd_cb_event_t event, esp_hidd_cb_param_t *param) {
-    if (event == ESP_HIDD_INIT_EVT) {
-        esp_hidd_app_param_t app_param = {};
-        app_param.name = "Voltar Nieswiszczuk 88";
-        app_param.description = "AI Smart Remote";
-        app_param.provider = "Voltar Industries";
-        app_param.subclass = ESP_HID_CLASS_KBD;
-        app_param.desc_list = (uint8_t*)s_hid_report_desc;
-        app_param.desc_list_len = sizeof(s_hid_report_desc);
-        esp_hidd_qos_param_t qos = {};
-        esp_bt_hid_device_register_app(&app_param, &qos, &qos);
-    } else if (event == ESP_HIDD_OPEN_EVT) {
-        s_bt_hid_connected = true;
-    } else if (event == ESP_HIDD_CLOSE_EVT) {
-        s_bt_hid_connected = false;
+static const uint8_t s_hid_info[] = { 0x11, 0x01, 0x00, 0x01 };
+static uint8_t s_hid_protocol_mode = 1;
+
+static int HidChrAccessCb(uint16_t conn_handle, uint16_t attr_handle, struct ble_gatt_access_ctxt* ctxt, void* arg) {
+    int id = (int)(intptr_t)arg;
+    if (id == 1) return os_mbuf_append(ctxt->om, s_hid_info, sizeof(s_hid_info)) == 0 ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES;
+    if (id == 2) return os_mbuf_append(ctxt->om, s_hid_report_map, sizeof(s_hid_report_map)) == 0 ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES;
+    if (id == 3) {
+        if (ctxt->op == BLE_GATT_ACCESS_OP_READ_CHR) return os_mbuf_append(ctxt->om, &s_hid_protocol_mode, 1) == 0 ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES;
+        return 0;
     }
+    if (id == 4) { static const uint8_t ref[] = {1, 1}; return os_mbuf_append(ctxt->om, ref, 2) == 0 ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES; }
+    if (id == 5) { static const uint8_t ref[] = {2, 1}; return os_mbuf_append(ctxt->om, ref, 2) == 0 ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES; }
+    return 0;
+}
+
+static const struct ble_gatt_svc_def s_hid_gatt_svcs[] = {
+    {
+        .type = BLE_GATT_SVC_TYPE_PRIMARY,
+        .uuid = BLE_UUID16_DECLARE(0x1812),
+        .characteristics = (struct ble_gatt_chr_def[]) {
+            { .uuid = BLE_UUID16_DECLARE(0x2A4A), .access_cb = HidChrAccessCb, .arg = (void*)1, .flags = BLE_GATT_CHR_F_READ },
+            { .uuid = BLE_UUID16_DECLARE(0x2A4B), .access_cb = HidChrAccessCb, .arg = (void*)2, .flags = BLE_GATT_CHR_F_READ },
+            { .uuid = BLE_UUID16_DECLARE(0x2A4E), .access_cb = HidChrAccessCb, .arg = (void*)3, .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_WRITE_NO_RSP },
+            {
+                .uuid = BLE_UUID16_DECLARE(0x2A4D), .access_cb = HidChrAccessCb, .arg = (void*)0,
+                .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_NOTIFY, .val_handle = &s_hid_consumer_handle,
+                .descriptors = (struct ble_gatt_dsc_def[]) {
+                    { .uuid = BLE_UUID16_DECLARE(0x2908), .att_flags = BLE_ATT_F_READ, .access_cb = HidChrAccessCb, .arg = (void*)4 }, { 0 }
+                }
+            },
+            {
+                .uuid = BLE_UUID16_DECLARE(0x2A4D), .access_cb = HidChrAccessCb, .arg = (void*)0,
+                .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_NOTIFY, .val_handle = &s_hid_kbd_handle,
+                .descriptors = (struct ble_gatt_dsc_def[]) {
+                    { .uuid = BLE_UUID16_DECLARE(0x2908), .att_flags = BLE_ATT_F_READ, .access_cb = HidChrAccessCb, .arg = (void*)5 }, { 0 }
+                }
+            },
+            { 0 }
+        }
+    },
+    { 0 }
+};
+
+static int BleGapEventCb(struct ble_gap_event* event, void* arg);
+
+static void BleStartAdvertise() {
+    struct ble_hs_adv_fields fields = {};
+    fields.flags = BLE_HS_ADV_F_DISC_GEN | BLE_HS_ADV_F_BREDR_UNSUP;
+    fields.appearance = 0x03C1;
+    fields.appearance_is_present = 1;
+    const char* name = "Voltar Nieswiszczuk 88";
+    fields.name = (uint8_t*)name;
+    fields.name_len = strlen(name);
+    fields.name_is_complete = 1;
+    ble_uuid16_t hid_uuid = BLE_UUID16_INIT(0x1812);
+    fields.uuids16 = &hid_uuid;
+    fields.num_uuids16 = 1;
+    fields.uuids16_is_complete = 1;
+    ble_gap_adv_set_fields(&fields);
+
+    struct ble_gap_adv_params adv_params = {};
+    adv_params.conn_mode = BLE_GAP_CONN_MODE_UND;
+    adv_params.disc_mode = BLE_GAP_DISC_MODE_GEN;
+    ble_gap_adv_start(BLE_OWN_ADDR_PUBLIC, nullptr, BLE_HS_FOREVER, &adv_params, BleGapEventCb, nullptr);
+}
+
+static int BleGapEventCb(struct ble_gap_event* event, void* arg) {
+    if (event->type == BLE_GAP_EVENT_CONNECT) {
+        if (event->connect.status == 0) s_ble_conn_handle = event->connect.conn_handle;
+        else BleStartAdvertise();
+    } else if (event->type == BLE_GAP_EVENT_DISCONNECT) {
+        s_ble_conn_handle = BLE_HS_CONN_HANDLE_NONE;
+        BleStartAdvertise();
+    }
+    return 0;
+}
+
+static void BleHostTask(void* param) {
+    nimble_port_run();
+    nimble_port_freertos_deinit();
+}
+
+static void BleOnSync() {
+    ble_hs_util_ensure_addr(0);
+    BleStartAdvertise();
+}
+
+static void SendBleConsumerKey(uint16_t usage) {
+    if (s_ble_conn_handle == BLE_HS_CONN_HANDLE_NONE) return;
+    uint8_t buf[2] = { (uint8_t)(usage & 0xFF), (uint8_t)(usage >> 8) };
+    struct os_mbuf* om = ble_hs_mbuf_from_flat(buf, 2);
+    ble_gatts_notify_custom(s_ble_conn_handle, s_hid_consumer_handle, om);
+    vTaskDelay(pdMS_TO_TICKS(50));
+    uint8_t zero[2] = {0, 0};
+    struct os_mbuf* om0 = ble_hs_mbuf_from_flat(zero, 2);
+    ble_gatts_notify_custom(s_ble_conn_handle, s_hid_consumer_handle, om0);
+}
+
+static void SendBleKbdKey(uint8_t keycode) {
+    if (s_ble_conn_handle == BLE_HS_CONN_HANDLE_NONE) return;
+    uint8_t buf[8] = {0, 0, keycode, 0, 0, 0, 0, 0};
+    struct os_mbuf* om = ble_hs_mbuf_from_flat(buf, 8);
+    ble_gatts_notify_custom(s_ble_conn_handle, s_hid_kbd_handle, om);
+    vTaskDelay(pdMS_TO_TICKS(50));
+    uint8_t zero[8] = {0};
+    struct os_mbuf* om0 = ble_hs_mbuf_from_flat(zero, 8);
+    ble_gatts_notify_custom(s_ble_conn_handle, s_hid_kbd_handle, om0);
 }
 
 class Sticks3AudioCodec : public Es8311AudioCodec {
@@ -132,34 +226,16 @@ private:
     }
 
     void InitializeBluetoothHid() {
-        if (esp_bt_controller_get_status() == ESP_BT_CONTROLLER_STATUS_IDLE) {
-            esp_bt_controller_config_t bt_cfg = BT_CONTROLLER_INIT_CONFIG_DEFAULT();
-            if (esp_bt_controller_init(&bt_cfg) != ESP_OK) return;
-            if (esp_bt_controller_enable(ESP_BT_MODE_BTDM) != ESP_OK) return;
+        if (nimble_port_init() == ESP_OK) {
+            ble_hs_cfg.sync_cb = BleOnSync;
+            ble_svc_gap_init();
+            ble_svc_gatt_init();
+            ble_svc_dis_init();
+            ble_gatts_count_cfg(s_hid_gatt_svcs);
+            ble_gatts_add_svcs(s_hid_gatt_svcs);
+            ble_svc_gap_device_name_set("Voltar Nieswiszczuk 88");
+            nimble_port_freertos_init(BleHostTask);
         }
-        if (esp_bluedroid_get_status() == ESP_BLUEDROID_STATUS_UNINITIALIZED) {
-            if (esp_bluedroid_init() != ESP_OK) return;
-            if (esp_bluedroid_enable() != ESP_OK) return;
-        }
-        esp_bt_gap_set_device_name("Voltar Nieswiszczuk 88");
-        esp_bt_hid_device_register_callback(BtHiddCallback);
-        esp_bt_hid_device_init();
-        esp_bt_gap_set_scan_mode(ESP_BT_CONNECTABLE, ESP_BT_GENERAL_DISCOVERABLE);
-    }
-
-    void SendHidKey(uint8_t keycode) {
-        uint8_t rep[8] = {0, 0, keycode, 0, 0, 0, 0, 0};
-        esp_bt_hid_device_send_report(ESP_HIDD_REPORT_TYPE_INTRDATA, 1, sizeof(rep), rep);
-        vTaskDelay(pdMS_TO_TICKS(45));
-        uint8_t rel[8] = {0};
-        esp_bt_hid_device_send_report(ESP_HIDD_REPORT_TYPE_INTRDATA, 1, sizeof(rel), rel);
-    }
-
-    void SendHidConsumer(uint8_t mask) {
-        esp_bt_hid_device_send_report(ESP_HIDD_REPORT_TYPE_INTRDATA, 2, 1, &mask);
-        vTaskDelay(pdMS_TO_TICKS(45));
-        uint8_t rel = 0;
-        esp_bt_hid_device_send_report(ESP_HIDD_REPORT_TYPE_INTRDATA, 2, 1, &rel);
     }
 
     void InitializePowerSave() {
@@ -392,20 +468,20 @@ private:
             "prev (poprzedni utwor), vol_up, vol_down, tiktok_next (kolejna rolka), tiktok_prev (poprzednia rolka).",
             PropertyList({ Property("action", kPropertyTypeString) }),
             [this](const PropertyList& props) -> ReturnValue {
-                if (!s_bt_hid_connected) {
+                if (s_ble_conn_handle == BLE_HS_CONN_HANDLE_NONE) {
                     return "Telefon nie jest polaczony przez Bluetooth. Polacz w ustawieniach telefonu z Voltar Nieswiszczuk 88.";
                 }
                 std::string act = props["action"].value<std::string>();
-                if (act == "play_pause") { SendHidConsumer(0x01); return "Przelaczono odtwarzanie/pauze."; }
-                if (act == "next")       { SendHidConsumer(0x02); return "Przelaczono na nastepny utwor."; }
-                if (act == "prev")       { SendHidConsumer(0x04); return "Przelaczono na poprzedni utwor."; }
+                if (act == "play_pause") { SendBleConsumerKey(0x00CD); return "Przelaczono odtwarzanie/pauze."; }
+                if (act == "next")       { SendBleConsumerKey(0x00B5); return "Przelaczono na nastepny utwor."; }
+                if (act == "prev")       { SendBleConsumerKey(0x00B6); return "Przelaczono na poprzedni utwor."; }
                 if (act == "photo" || act == "record" || act == "vol_up") {
-                    SendHidConsumer(0x08);
+                    SendBleConsumerKey(0x00E9);
                     return "Wyslano sygnal spustu aparatu / glosniej.";
                 }
-                if (act == "vol_down")   { SendHidConsumer(0x10); return "Sciszono telefon."; }
-                if (act == "tiktok_next"){ SendHidKey(0x51); return "Przewinieto na kolejna rolke."; }
-                if (act == "tiktok_prev"){ SendHidKey(0x52); return "Przewinieto na poprzednia rolke."; }
+                if (act == "vol_down")   { SendBleConsumerKey(0x00EA); return "Sciszono telefon."; }
+                if (act == "tiktok_next"){ SendBleKbdKey(0x51); return "Przewinieto na kolejna rolke."; }
+                if (act == "tiktok_prev"){ SendBleKbdKey(0x52); return "Przewinieto na poprzednia rolke."; }
                 return "Nieznana akcja Bluetooth: " + act;
             });
     }
@@ -469,8 +545,8 @@ private:
         });
 
         user_button_.OnClick([this]() {
-            if (s_bt_hid_connected) {
-                SendHidConsumer(0x08);
+            if (s_ble_conn_handle != BLE_HS_CONN_HANDLE_NONE) {
+                SendBleConsumerKey(0x00E9);
                 if (display_) display_->ShowNotification("BT: Zdjecie / Klik!", 1500);
                 return;
             }
