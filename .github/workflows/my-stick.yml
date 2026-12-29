@@ -18,7 +18,8 @@ jobs:
         run: |
           source "$IDF_PATH/export.sh"
           idf.py --version
-          python scripts/build.py m5stack/stick-s3 --language pl-PL --zip
+          python scripts/build.py m5stack/stick-s3 --language pl-PL --wake-word-display-name "Nieświszczuk osiem osiem" --zip
+
 
       - uses: actions/upload-artifact@v7
         with:
