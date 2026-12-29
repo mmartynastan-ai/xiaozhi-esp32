@@ -33,6 +33,7 @@
 #include <freertos/queue.h>
 #include <vector>
 #include <cstring>
+#include <cstdio>
 #include "M5PM1.h"
 
 #define TAG "M5StackStickS3"
@@ -61,7 +62,6 @@ static const uint8_t s_hid_report_map[] = {
 
 static const uint8_t s_hid_info[] = { 0x11, 0x01, 0x00, 0x01 };
 static uint8_t s_hid_protocol_mode = 1;
-
 static int HidChrAccessCb(uint16_t conn_handle, uint16_t attr_handle, struct ble_gatt_access_ctxt* ctxt, void* arg) {
     int id = (int)(intptr_t)arg;
     if (id == 1) return os_mbuf_append(ctxt->om, s_hid_info, sizeof(s_hid_info)) == 0 ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES;
@@ -106,14 +106,17 @@ static void BleStartAdvertise() {
     fields.flags = BLE_HS_ADV_F_DISC_GEN | BLE_HS_ADV_F_BREDR_UNSUP;
     fields.appearance = 0x03C1;
     fields.appearance_is_present = 1;
-    const char* name = "Nieswiszczuk";
-    fields.name = (uint8_t*)name;
-    fields.name_len = strlen(name);
-    fields.name_is_complete = 1;
     fields.uuids16 = (ble_uuid16_t*)&UUID_HID_SVC;
     fields.num_uuids16 = 1;
     fields.uuids16_is_complete = 1;
     ble_gap_adv_set_fields(&fields);
+
+    struct ble_hs_adv_fields rsp_fields = {};
+    const char* name = "Nieswiszczuk";
+    rsp_fields.name = (uint8_t*)name;
+    rsp_fields.name_len = strlen(name);
+    rsp_fields.name_is_complete = 1;
+    ble_gap_adv_rsp_set_fields(&rsp_fields);
 
     struct ble_gap_adv_params adv_params = {};
     adv_params.conn_mode = BLE_GAP_CONN_MODE_UND;
@@ -132,36 +135,25 @@ static int BleGapEventCb(struct ble_gap_event* event, void* arg) {
     return 0;
 }
 
-static void BleHostTask(void* param) {
-    nimble_port_run();
-    nimble_port_freertos_deinit();
-}
-
-static void BleOnSync() {
-    ble_hs_util_ensure_addr(0);
-    BleStartAdvertise();
-}
+static void BleHostTask(void* param) { nimble_port_run(); nimble_port_freertos_deinit(); }
+static void BleOnSync() { ble_hs_util_ensure_addr(0); BleStartAdvertise(); }
 
 static void SendBleConsumerKey(uint16_t usage) {
     if (s_ble_conn_handle == BLE_HS_CONN_HANDLE_NONE) return;
     uint8_t buf[2] = { (uint8_t)(usage & 0xFF), (uint8_t)(usage >> 8) };
-    struct os_mbuf* om = ble_hs_mbuf_from_flat(buf, 2);
-    ble_gatts_notify_custom(s_ble_conn_handle, s_hid_consumer_handle, om);
+    ble_gatts_notify_custom(s_ble_conn_handle, s_hid_consumer_handle, ble_hs_mbuf_from_flat(buf, 2));
     vTaskDelay(pdMS_TO_TICKS(50));
     uint8_t zero[2] = {0, 0};
-    struct os_mbuf* om0 = ble_hs_mbuf_from_flat(zero, 2);
-    ble_gatts_notify_custom(s_ble_conn_handle, s_hid_consumer_handle, om0);
+    ble_gatts_notify_custom(s_ble_conn_handle, s_hid_consumer_handle, ble_hs_mbuf_from_flat(zero, 2));
 }
 
 static void SendBleKbdKey(uint8_t keycode) {
     if (s_ble_conn_handle == BLE_HS_CONN_HANDLE_NONE) return;
     uint8_t buf[8] = {0, 0, keycode, 0, 0, 0, 0, 0};
-    struct os_mbuf* om = ble_hs_mbuf_from_flat(buf, 8);
-    ble_gatts_notify_custom(s_ble_conn_handle, s_hid_kbd_handle, om);
+    ble_gatts_notify_custom(s_ble_conn_handle, s_hid_kbd_handle, ble_hs_mbuf_from_flat(buf, 8));
     vTaskDelay(pdMS_TO_TICKS(50));
     uint8_t zero[8] = {0};
-    struct os_mbuf* om0 = ble_hs_mbuf_from_flat(zero, 8);
-    ble_gatts_notify_custom(s_ble_conn_handle, s_hid_kbd_handle, om0);
+    ble_gatts_notify_custom(s_ble_conn_handle, s_hid_kbd_handle, ble_hs_mbuf_from_flat(zero, 8));
 }
 
 class Sticks3AudioCodec : public Es8311AudioCodec {
@@ -192,8 +184,10 @@ private:
     rmt_channel_handle_t ir_tx_chan_ = nullptr;
     rmt_encoder_handle_t ir_copy_encoder_ = nullptr;
     lv_obj_t* flashlight_overlay_ = nullptr;
+    lv_obj_t* timer_badge_ = nullptr;
+    lv_obj_t* timer_label_ = nullptr;
     esp_timer_handle_t power_save_timer_ = nullptr;
-    esp_timer_handle_t pomodoro_timer_ = nullptr;
+    int64_t timer_end_us_ = 0;
     int idle_seconds_ = 0;
     bool dimmed_ = false;
 
@@ -241,29 +235,67 @@ private:
         }
     }
 
-    void InitializePowerSave() {
-        esp_timer_create_args_t timer_args = {
-            .callback = [](void* arg) {
-                auto* self = static_cast<M5StackStickS3Board*>(arg);
-                if (self->flashlight_overlay_ != nullptr) return;
-                auto state = Application::GetInstance().GetDeviceState();
-                if (state == kDeviceStateIdle) {
-                    self->idle_seconds_++;
-                    if (self->idle_seconds_ >= 25 && !self->dimmed_) {
-                        self->dimmed_ = true;
-                        self->GetBacklight()->SetBrightness(15);
-                    }
-                } else {
-                    self->idle_seconds_ = 0;
-                    if (self->dimmed_) {
-                        self->dimmed_ = false;
-                        self->GetBacklight()->SetBrightness(75);
-                    }
+    void UpdateTimerUiAndPowerSave() {
+        int64_t now = esp_timer_get_time();
+        if (timer_end_us_ > 0) {
+            int64_t rem_us = timer_end_us_ - now;
+            if (rem_us <= 0) {
+                timer_end_us_ = 0;
+                if (display_) {
+                    DisplayLockGuard lock(display_);
+                    if (timer_badge_) { lv_obj_del(timer_badge_); timer_badge_ = nullptr; timer_label_ = nullptr; }
                 }
-            },
+                Application::GetInstance().Schedule([this]() {
+                    if (display_) display_->ShowNotification("CZAS MINAL! PRZERWA!", 6000);
+                    AudioCodec* codec = GetAudioCodec();
+                    const int sr = AUDIO_OUTPUT_SAMPLE_RATE;
+                    std::vector<int16_t> beep(sr / 5);
+                    for (int b = 0; b < 4; b++) {
+                        int period = sr / 2200;
+                        for (size_t i = 0; i < beep.size(); i++) beep[i] = ((i % period) < (period / 2)) ? 24000 : -24000;
+                        if (codec) codec->OutputData(beep);
+                        vTaskDelay(pdMS_TO_TICKS(150));
+                    }
+                });
+            } else if (display_) {
+                int total_sec = (int)(rem_us / 1000000ULL);
+                char buf[24];
+                snprintf(buf, sizeof(buf), "TIMER %02d:%02d", total_sec / 60, total_sec % 60);
+                DisplayLockGuard lock(display_);
+                if (!timer_badge_) {
+                    timer_badge_ = lv_obj_create(lv_screen_active());
+                    lv_obj_set_size(timer_badge_, 115, 24);
+                    lv_obj_align(timer_badge_, LV_ALIGN_BOTTOM_MID, 0, -6);
+                    lv_obj_set_style_bg_color(timer_badge_, lv_color_hex(0x1E1E2E), 0);
+                    lv_obj_set_style_bg_opa(timer_badge_, LV_OPA_80, 0);
+                    lv_obj_set_style_border_color(timer_badge_, lv_color_hex(0xFFB347), 0);
+                    lv_obj_set_style_border_width(timer_badge_, 1, 0);
+                    lv_obj_set_style_radius(timer_badge_, 12, 0);
+                    lv_obj_set_style_pad_all(timer_badge_, 0, 0);
+                    timer_label_ = lv_label_create(timer_badge_);
+                    lv_obj_set_style_text_color(timer_label_, lv_color_hex(0xFFFFFF), 0);
+                    lv_obj_center(timer_label_);
+                }
+                if (timer_label_) lv_label_set_text(timer_label_, buf);
+            }
+        }
+
+        if (flashlight_overlay_ != nullptr) return;
+        auto state = Application::GetInstance().GetDeviceState();
+        if (state == kDeviceStateIdle && timer_end_us_ == 0) {
+            idle_seconds_++;
+            if (idle_seconds_ >= 25 && !dimmed_) { dimmed_ = true; GetBacklight()->SetBrightness(15); }
+        } else {
+            idle_seconds_ = 0;
+            if (dimmed_) { dimmed_ = false; GetBacklight()->SetBrightness(75); }
+        }
+    }
+    void InitializeSystemTimer() {
+        esp_timer_create_args_t timer_args = {
+            .callback = [](void* arg) { static_cast<M5StackStickS3Board*>(arg)->UpdateTimerUiAndPowerSave(); },
             .arg = this,
             .dispatch_method = ESP_TIMER_TASK,
-            .name = "power_save"
+            .name = "sys_tick"
         };
         if (esp_timer_create(&timer_args, &power_save_timer_) == ESP_OK) {
             esp_timer_start_periodic(power_save_timer_, 1000000);
@@ -280,11 +312,7 @@ private:
             .flags = { .invert_out = false, .with_dma = false },
         };
         if (rmt_new_tx_channel(&tx_cfg, &ir_tx_chan_) == ESP_OK) {
-            rmt_carrier_config_t carrier_cfg = {
-                .frequency_hz = 38000,
-                .duty_cycle = 0.33f,
-                .flags = { .polarity_active_low = false },
-            };
+            rmt_carrier_config_t carrier_cfg = { .frequency_hz = 38000, .duty_cycle = 0.33f, .flags = { .polarity_active_low = false } };
             rmt_apply_carrier(ir_tx_chan_, &carrier_cfg);
             rmt_copy_encoder_config_t copy_cfg = {};
             rmt_new_copy_encoder(&copy_cfg, &ir_copy_encoder_);
@@ -295,8 +323,7 @@ private:
     bool SendRawIr(const std::vector<rmt_symbol_word_t>& symbols) {
         if (!ir_tx_chan_ || !ir_copy_encoder_ || symbols.empty()) return false;
         rmt_transmit_config_t tx_config = { .loop_count = 0 };
-        if (rmt_transmit(ir_tx_chan_, ir_copy_encoder_, symbols.data(),
-                         symbols.size() * sizeof(rmt_symbol_word_t), &tx_config) != ESP_OK) return false;
+        if (rmt_transmit(ir_tx_chan_, ir_copy_encoder_, symbols.data(), symbols.size() * sizeof(rmt_symbol_word_t), &tx_config) != ESP_OK) return false;
         rmt_tx_wait_all_done(ir_tx_chan_, pdMS_TO_TICKS(500));
         return true;
     }
@@ -316,11 +343,8 @@ private:
 
     bool LearnAndSaveIr(const std::string& button_name) {
         rmt_rx_channel_config_t rx_cfg = {
-            .gpio_num = IR_RX_GPIO,
-            .clk_src = RMT_CLK_SRC_DEFAULT,
-            .resolution_hz = 1000000,
-            .mem_block_symbols = 256,
-            .flags = { .invert_in = false, .with_dma = false },
+            .gpio_num = IR_RX_GPIO, .clk_src = RMT_CLK_SRC_DEFAULT, .resolution_hz = 1000000,
+            .mem_block_symbols = 256, .flags = { .invert_in = false, .with_dma = false },
         };
         rmt_channel_handle_t rx_chan = nullptr;
         if (rmt_new_rx_channel(&rx_cfg, &rx_chan) != ESP_OK) return false;
@@ -341,23 +365,16 @@ private:
 
         rmt_rx_done_event_data_t rx_data;
         bool received = (xQueueReceive(rx_queue, &rx_data, pdMS_TO_TICKS(8000)) == pdTRUE);
-
-        rmt_disable(rx_chan);
-        rmt_del_channel(rx_chan);
-        vQueueDelete(rx_queue);
+        rmt_disable(rx_chan); rmt_del_channel(rx_chan); vQueueDelete(rx_queue);
 
         if (!received || rx_data.num_symbols < 6) return false;
-        for (size_t i = 0; i < rx_data.num_symbols; i++) {
-            rx_buf[i].level0 = !rx_buf[i].level0;
-            rx_buf[i].level1 = !rx_buf[i].level1;
-        }
+        for (size_t i = 0; i < rx_data.num_symbols; i++) { rx_buf[i].level0 = !rx_buf[i].level0; rx_buf[i].level1 = !rx_buf[i].level1; }
 
         nvs_handle_t nvs;
         if (nvs_open("ir_codes", NVS_READWRITE, &nvs) != ESP_OK) return false;
         std::string key = button_name.substr(0, 15);
         esp_err_t err = nvs_set_blob(nvs, key.c_str(), rx_buf.data(), rx_data.num_symbols * sizeof(rmt_symbol_word_t));
-        nvs_commit(nvs);
-        nvs_close(nvs);
+        nvs_commit(nvs); nvs_close(nvs);
         return err == ESP_OK;
     }
 
@@ -366,10 +383,7 @@ private:
         if (nvs_open("ir_codes", NVS_READONLY, &nvs) != ESP_OK) return false;
         std::string key = button_name.substr(0, 15);
         size_t blob_size = 0;
-        if (nvs_get_blob(nvs, key.c_str(), nullptr, &blob_size) != ESP_OK || blob_size == 0) {
-            nvs_close(nvs);
-            return false;
-        }
+        if (nvs_get_blob(nvs, key.c_str(), nullptr, &blob_size) != ESP_OK || blob_size == 0) { nvs_close(nvs); return false; }
         std::vector<rmt_symbol_word_t> syms(blob_size / sizeof(rmt_symbol_word_t));
         nvs_get_blob(nvs, key.c_str(), syms.data(), &blob_size);
         nvs_close(nvs);
@@ -378,9 +392,7 @@ private:
     void InitializeTools() {
         auto& mcp = McpServer::GetInstance();
 
-        mcp.AddTool("self.ir.naucz",
-            "Zapisz przycisk z domowego pilota podczerwieni (TV, klimatyzacja, dekoder). "
-            "Przycisk: tv_power, tv_vol_up, tv_vol_down, tv_ch_up, tv_ch_down, ac_on, ac_off, ac_cooler, ac_warmer, num_0..num_9.",
+        mcp.AddTool("self.ir.naucz", "Zapisz przycisk z pilota podczerwieni (TV, klimatyzacja, dekoder).",
             PropertyList({ Property("przycisk", kPropertyTypeString) }),
             [this](const PropertyList& props) -> ReturnValue {
                 std::string name = props["przycisk"].value<std::string>();
@@ -390,8 +402,7 @@ private:
                 return ok ? ("Zapisano kod podczerwieni dla przycisku: " + name) : "Nie odebrano sygnalu z pilota w 8 sekund.";
             });
 
-        mcp.AddTool("self.ir.wyslij",
-            "Wyslij zapisany sygnal podczerwieni IR do telewizora lub klimatyzacji po nazwie przycisku.",
+        mcp.AddTool("self.ir.wyslij", "Wyslij sygnal podczerwieni IR do TV lub klimatyzacji po nazwie przycisku.",
             PropertyList({ Property("przycisk", kPropertyTypeString) }),
             [this](const PropertyList& props) -> ReturnValue {
                 std::string name = props["przycisk"].value<std::string>();
@@ -404,49 +415,36 @@ private:
                 return "Przycisk " + name + " nie jest jeszcze nauczony.";
             });
 
-        mcp.AddTool("self.device.znajdz_mnie",
-            "Uruchamia bardzo glosna 8-sekundowa syrene alarmowa 100% i blyskanie ekranu, aby znalezc zagubione urzadzenie.",
+        mcp.AddTool("self.device.znajdz_mnie", "Uruchamia glosna 8-sekundowa syrene alarmowa 100% i blyskanie ekranu.",
             PropertyList(),
             [this](const PropertyList& props) -> ReturnValue {
-                auto& app = Application::GetInstance();
-                app.Schedule([this]() {
+                Application::GetInstance().Schedule([this]() {
                     AudioCodec* codec = GetAudioCodec();
                     int prev_vol = codec ? codec->output_volume() : 80;
-                    if (codec) {
-                        codec->SetOutputVolume(100);
-                        codec->AudioCodec::SetOutputVolume(100);
-                    }
+                    if (codec) { codec->SetOutputVolume(100); codec->AudioCodec::SetOutputVolume(100); }
                     if (display_) display_->ShowNotification("ALARM! TUTAJ JESTEM!", 8000);
-
                     const int sr = AUDIO_OUTPUT_SAMPLE_RATE;
                     std::vector<int16_t> tone(sr / 4);
                     for (int cycle = 0; cycle < 16; cycle++) {
                         GetBacklight()->SetBrightness((cycle % 2 == 0) ? 100 : 10);
                         int freq = (cycle % 2 == 0) ? 2600 : 3300;
                         int period = sr / freq;
-                        for (size_t i = 0; i < tone.size(); i++) {
-                            tone[i] = ((i % period) < (period / 2)) ? 28000 : -28000;
-                        }
+                        for (size_t i = 0; i < tone.size(); i++) tone[i] = ((i % period) < (period / 2)) ? 28000 : -28000;
                         if (codec) codec->OutputData(tone);
                     }
-
                     GetBacklight()->SetBrightness(75);
                     if (codec) codec->SetOutputVolume(prev_vol);
                 });
                 return "Uruchomiono glosna syrene lokalizacyjna!";
             });
 
-        mcp.AddTool("self.device.latarka",
-            "Wlacza lub wylacza latarke albo ciepla lampke nocna na ekranie. tryb: biala (jasna latarka), ciepla (ciepla lampka do czytania), wylacz.",
+        mcp.AddTool("self.device.latarka", "Wlacza lub wylacza latarke / lampke na ekranie. tryb: biala, ciepla, fioletowa, wylacz.",
             PropertyList({ Property("tryb", kPropertyTypeString) }),
             [this](const PropertyList& props) -> ReturnValue {
                 std::string mode = props["tryb"].value<std::string>();
                 DisplayLockGuard lock(display_);
                 if (mode == "wylacz" || mode == "off") {
-                    if (flashlight_overlay_) {
-                        lv_obj_del(flashlight_overlay_);
-                        flashlight_overlay_ = nullptr;
-                    }
+                    if (flashlight_overlay_) { lv_obj_del(flashlight_overlay_); flashlight_overlay_ = nullptr; }
                     GetBacklight()->SetBrightness(75);
                     return "Wylaczono latarke.";
                 }
@@ -459,71 +457,65 @@ private:
                 if (mode == "ciepla" || mode == "warm") {
                     lv_obj_set_style_bg_color(flashlight_overlay_, lv_color_hex(0xFFB347), 0);
                     GetBacklight()->SetBrightness(85);
-                    return "Wlaczono ciepla bursztynowa lampke nocna do czytania.";
+                    return "Wlaczono ciepla bursztynowa lampke nocna.";
+                }
+                if (mode == "fioletowa" || mode == "purple" || mode == "violet") {
+                    lv_obj_set_style_bg_color(flashlight_overlay_, lv_color_hex(0x9D00FF), 0);
+                    GetBacklight()->SetBrightness(90);
+                    return "Wlaczono fioletowa lampke nastrojowa.";
                 }
                 lv_obj_set_style_bg_color(flashlight_overlay_, lv_color_hex(0xFFFFFF), 0);
                 GetBacklight()->SetBrightness(100);
                 return "Wlaczono jasna biala latarke.";
             });
 
-        mcp.AddTool("self.device.minutnik",
-            "Ustawia minutnik / timer nauki Pomodoro na urzadzeniu (w minutach, od 1 do 120).",
+        mcp.AddTool("self.device.minutnik", "Ustawia minutnik z odliczaniem na ekranie (w minutach, 0 aby anulowac).",
             PropertyList({ Property("minuty", kPropertyTypeInteger) }),
             [this](const PropertyList& props) -> ReturnValue {
                 int mins = props["minuty"].value<int>();
-                if (mins < 1) mins = 1;
-                if (mins > 120) mins = 120;
-                if (pomodoro_timer_) {
-                    esp_timer_stop(pomodoro_timer_);
-                    esp_timer_delete(pomodoro_timer_);
-                    pomodoro_timer_ = nullptr;
+                if (mins <= 0) {
+                    timer_end_us_ = 0;
+                    if (display_) { DisplayLockGuard lock(display_); if (timer_badge_) { lv_obj_del(timer_badge_); timer_badge_ = nullptr; timer_label_ = nullptr; } }
+                    return "Anulowano minutnik.";
                 }
-                esp_timer_create_args_t t_args = {
-                    .callback = [](void* arg) {
-                        auto* self = static_cast<M5StackStickS3Board*>(arg);
-                        Application::GetInstance().Schedule([self]() {
-                            if (self->display_) self->display_->ShowNotification("CZAS MINAL! PRZERWA!", 6000);
-                            AudioCodec* codec = self->GetAudioCodec();
-                            const int sr = AUDIO_OUTPUT_SAMPLE_RATE;
-                            std::vector<int16_t> beep(sr / 5);
-                            for (int b = 0; b < 4; b++) {
-                                int period = sr / 2200;
-                                for (size_t i = 0; i < beep.size(); i++) beep[i] = ((i % period) < (period / 2)) ? 24000 : -24000;
-                                if (codec) codec->OutputData(beep);
-                                vTaskDelay(pdMS_TO_TICKS(150));
-                            }
-                        });
-                    },
-                    .arg = this,
-                    .dispatch_method = ESP_TIMER_TASK,
-                    .name = "pomodoro"
-                };
-                esp_timer_create(&t_args, &pomodoro_timer_);
-                esp_timer_start_once(pomodoro_timer_, (uint64_t)mins * 60ULL * 1000000ULL);
-                if (display_) display_->ShowNotification("Minutnik: " + std::to_string(mins) + " min", 3000);
-                return "Ustawiono minutnik na " + std::to_string(mins) + " minut.";
+                if (mins > 120) mins = 120;
+                timer_end_us_ = esp_timer_get_time() + (int64_t)mins * 60LL * 1000000LL;
+                return "Ustawiono minutnik na " + std::to_string(mins) + " minut. Licznik odlicza na ekranie.";
+            });
+
+        mcp.AddTool("self.device.minutnik_status", "Sprawdza ile minut i sekund zostalo do konca minutnika.",
+            PropertyList(),
+            [this](const PropertyList& props) -> ReturnValue {
+                if (timer_end_us_ <= 0) return "Nie ma aktywnego minutnika.";
+                int64_t rem_us = timer_end_us_ - esp_timer_get_time();
+                if (rem_us <= 0) return "Minutnik wlasnie sie skonczyl.";
+                int total_sec = (int)(rem_us / 1000000LL);
+                return "Do konca zostalo " + std::to_string(total_sec / 60) + " minut i " + std::to_string(total_sec % 60) + " sekund.";
+            });
+
+        mcp.AddTool("self.device.bateria", "Sprawdza aktualny poziom naladowania baterii urzadzenia.",
+            PropertyList(),
+            [this](const PropertyList& props) -> ReturnValue {
+                int lvl = 0; bool chg = false, dis = false;
+                if (!GetBatteryLevel(lvl, chg, dis)) return "Nie udalo sie odczytac poziomu baterii.";
+                return "Poziom baterii wynosi " + std::to_string(lvl) + " procent. " + (chg ? "Urzadzenie jest teraz ladowane." : "Praca na baterii.");
             });
 
         mcp.AddTool("self.bluetooth.pilot",
-            "Zastepuje pilot Bluetooth do smartfona lub tabletu (iPhone, Android, iPad) sparowanego z Voltar Nieswiszczuk 88. "
-            "akcja: zdjecie (robienie zdjecia / nagrywanie wideo), pauza (Spotify/YouTube), nastepny (nastepny utwor), "
-            "poprzedni (poprzedni utwor), glosniej, ciszej, tiktok_nastepny (kolejna rolka), tiktok_poprzedni (poprzednia rolka), tiktok_polub (polub filmik).",
+            "Pilot Bluetooth do telefonu/tabletu (Nieswiszczuk). akcja: zdjecie, nagrywaj, pauza, nastepny, poprzedni, glosniej, ciszej, tiktok_nastepny, tiktok_poprzedni, tiktok_polub.",
             PropertyList({ Property("akcja", kPropertyTypeString) }),
             [this](const PropertyList& props) -> ReturnValue {
                 if (s_ble_conn_handle == BLE_HS_CONN_HANDLE_NONE) {
-                    return "Telefon nie jest polaczony przez Bluetooth. Wejdz w ustawienia Bluetooth w telefonie i wybierz Voltar Nieswiszczuk 88.";
+                    return "Telefon nie jest polaczony przez Bluetooth. Wybierz Nieswiszczuk w ustawieniach Bluetooth telefonu.";
                 }
                 std::string act = props["akcja"].value<std::string>();
                 if (act == "pauza" || act == "play_pause")  { SendBleConsumerKey(0x00CD); return "Przelaczono odtwarzanie/pauze."; }
-                if (act == "nastepny" || act == "next")     { SendBleConsumerKey(0x00B5); return "Przelaczono na nastepny utwor."; }
-                if (act == "poprzedni" || act == "prev")    { SendBleConsumerKey(0x00B6); return "Przelaczono na poprzedni utwor."; }
-                if (act == "zdjecie" || act == "nagrywaj" || act == "glosniej") {
-                    SendBleConsumerKey(0x00E9);
-                    return "Wykonano akcje (Zdjecie / Nagrywanie / Glosniej).";
-                }
+                if (act == "nastepny" || act == "next")     { SendBleConsumerKey(0x00B5); return "Nastepny utwor."; }
+                if (act == "poprzedni" || act == "prev")    { SendBleConsumerKey(0x00B6); return "Poprzedni utwor."; }
+                if (act == "zdjecie" || act == "nagrywaj" || act == "glosniej") { SendBleConsumerKey(0x00E9); return "Wykonano akcje (Zdjecie / Nagrywanie / Glosniej)."; }
                 if (act == "ciszej")                        { SendBleConsumerKey(0x00EA); return "Sciszono telefon."; }
-                if (act == "tiktok_nastepny")               { SendBleKbdKey(0x51); return "Przewinieto na kolejny filmik."; }
-                if (act == "tiktok_poprzedni")              { SendBleKbdKey(0x52); return "Przewinieto na poprzedni filmik."; }
+                if (act == "tiktok_nastepny")               { SendBleKbdKey(0x51); return "Nastepny filmik."; }
+                if (act == "tiktok_poprzedni")              { SendBleKbdKey(0x52); return "Poprzedni filmik."; }
                 if (act == "tiktok_polub")                  { SendBleKbdKey(0x2C); vTaskDelay(pdMS_TO_TICKS(80)); SendBleKbdKey(0x2C); return "Polubiono filmik."; }
                 return "Nieznana akcja pilota Bluetooth: " + act;
             });
@@ -616,7 +608,7 @@ public:
         InitializeLcdDisplay();
         InitializeButtons();
         InitializeTools();
-        InitializePowerSave();
+        InitializeSystemTimer();
         GetBacklight()->SetBrightness(75);
     }
 
