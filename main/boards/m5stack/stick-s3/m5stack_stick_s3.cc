@@ -19,6 +19,7 @@
 #include <esp_log.h>
 #include <esp_timer.h>
 #include <esp_wifi.h>
+#include <esp_random.h>
 #include <nvs.h>
 #include <wifi_manager.h>
 #include <lvgl.h>
@@ -29,7 +30,6 @@
 #include "services/gap/ble_svc_gap.h"
 #include "services/gatt/ble_svc_gatt.h"
 #include "services/dis/ble_svc_dis.h"
-#include "store/config/ble_store_config.h"
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 #include <freertos/queue.h>
@@ -272,6 +272,24 @@ private:
     bool sos_phase_ = false;
     int saved_vol_before_mute_ = 80;
 
+    void SaveAlarmsToNvs() {
+        nvs_handle_t nvs;
+        if (nvs_open("alarms_cfg", NVS_READWRITE, &nvs) == ESP_OK) {
+            nvs_set_blob(nvs, "list", alarms_, sizeof(alarms_));
+            nvs_commit(nvs);
+            nvs_close(nvs);
+        }
+    }
+
+    void LoadAlarmsFromNvs() {
+        nvs_handle_t nvs;
+        if (nvs_open("alarms_cfg", NVS_READONLY, &nvs) == ESP_OK) {
+            size_t sz = sizeof(alarms_);
+            nvs_get_blob(nvs, "list", alarms_, &sz);
+            nvs_close(nvs);
+        }
+    }
+
     void InitializeI2c() {
         i2c_master_bus_config_t i2c_bus_cfg = {
             .i2c_port = I2C_NUM_0,
@@ -312,7 +330,6 @@ private:
             ble_hs_cfg.sm_sc = 1;
             ble_hs_cfg.sm_our_key_dist = BLE_SM_PAIR_KEY_DIST_ENC | BLE_SM_PAIR_KEY_DIST_ID;
             ble_hs_cfg.sm_their_key_dist = BLE_SM_PAIR_KEY_DIST_ENC | BLE_SM_PAIR_KEY_DIST_ID;
-            ble_store_config_init();
             ble_svc_gap_init();
             ble_svc_gatt_init();
             ble_svc_dis_init();
@@ -667,7 +684,7 @@ private:
                 return "Wlaczono jasna biala latarke.";
             });
         mcp.AddTool("self.device.budzik",
-            "Ustawia alarm / budzik na konkretna godzine (np. godzina=17, minuta=40, etykieta='Nauka' lub 'Odpoczynek').",
+            "Ustawia alarm / budzik na konkretna godzine (zapisywany trwale w urzadzeniu, np. godzina=17, minuta=40, etykieta='Nauka').",
             PropertyList({
                 Property("godzina", kPropertyTypeInteger),
                 Property("minuta", kPropertyTypeInteger),
@@ -686,6 +703,7 @@ private:
                 alarms_[slot].minute = m;
                 alarms_[slot].last_triggered_yday = -1;
                 snprintf(alarms_[slot].label, sizeof(alarms_[slot].label), "%s", lbl.c_str());
+                SaveAlarmsToNvs();
                 char buf[80];
                 snprintf(buf, sizeof(buf), "Ustawiono alarm %s na %02d:%02d.", lbl.c_str(), h, m);
                 if (display_) display_->ShowNotification(buf, 3000);
@@ -693,12 +711,13 @@ private:
             });
 
         mcp.AddTool("self.device.budzik_lista",
-            "Sprawdza ustawione alarmy / budziki lub usuwa wszystkie gdy wyczysc=true.",
+            "Sprawdza zapisane alarmy / budziki lub usuwa wszystkie gdy wyczysc=true.",
             PropertyList({ Property("wyczysc", kPropertyTypeBoolean) }),
             [this](const PropertyList& props) -> ReturnValue {
                 if (props["wyczysc"].value<bool>()) {
                     for (int i = 0; i < 4; i++) alarms_[i].active = false;
-                    return "Usunieto wszystkie ustawione budziki.";
+                    SaveAlarmsToNvs();
+                    return "Usunieto wszystkie zapisane budziki.";
                 }
                 std::string res;
                 for (int i = 0; i < 4; i++) {
@@ -712,7 +731,7 @@ private:
             });
 
         mcp.AddTool("self.device.minutnik",
-            "Ustawia minutnik z paskiem odliczania pod paskiem statusu (czas podawaj w sekundach, np. 15 dla 15 sekund, 60 dla 1 minuty, 0 aby anulowac).",
+            "Ustawia minutnik z paskiem odliczania pod paskiem statusu (czas w sekundach, np. 15 dla 15 sekund, 60 dla 1 minuty, 0 aby anulowac).",
             PropertyList({ Property("sekundy", kPropertyTypeInteger) }),
             [this](const PropertyList& props) -> ReturnValue {
                 int secs = props["sekundy"].value<int>();
@@ -738,7 +757,7 @@ private:
             });
 
         mcp.AddTool("self.device.mors",
-            "Koduje lub odkodowuje wiadomosc kodem Morse'a i wyswietla wynik na ekranie. tryb: zakoduj, odkoduj, zamknij.",
+            "Koduje lub odkodowuje wiadomosc kodem Morse'a na ekranie z dzwiekiem telegrafu. tryb: zakoduj, odkoduj, zamknij.",
             PropertyList({
                 Property("tryb", kPropertyTypeString),
                 Property("tekst", kPropertyTypeString)
@@ -789,6 +808,23 @@ private:
                     lv_label_set_text(lbl, out.c_str());
                     lv_obj_center(lbl);
                 }
+                if (!silent_mode_ && mode != "odkoduj") {
+                    std::string morse_copy = out;
+                    Application::GetInstance().Schedule([this, morse_copy]() {
+                        AudioCodec* codec = GetAudioCodec();
+                        if (!codec) return;
+                        const int sr = AUDIO_OUTPUT_SAMPLE_RATE;
+                        int period = sr / 750;
+                        std::vector<int16_t> dit(sr / 14), dah(sr / 5), pause(sr / 14);
+                        for (size_t i = 0; i < dit.size(); i++) dit[i] = ((i % period) < (period / 2)) ? 18000 : -18000;
+                        for (size_t i = 0; i < dah.size(); i++) dah[i] = ((i % period) < (period / 2)) ? 18000 : -18000;
+                        for (char mc : morse_copy) {
+                            if (mc == '.') { codec->OutputData(dit); codec->OutputData(pause); }
+                            else if (mc == '-') { codec->OutputData(dah); codec->OutputData(pause); }
+                            else { vTaskDelay(pdMS_TO_TICKS(140)); }
+                        }
+                    });
+                }
                 return (mode == "odkoduj" ? "Odkodowana wiadomosc: " : "Zakodowano na ekranie: ") + out;
             });
         mcp.AddTool("self.device.szum_relaks", "Odtwarza kojacy szum do nauki lub zasypiania przez podana liczbe sekund (od 5 do 120).",
@@ -812,6 +848,21 @@ private:
                     }
                 });
                 return "Wlaczono kojacy szum na " + std::to_string(secs) + " sekund.";
+            });
+
+        mcp.AddTool("self.device.losuj", "Sprzetowy generator liczb losowych (np. rzut kostka 1-6, losowanie numeru z dziennika 1-35).",
+            PropertyList({
+                Property("od", kPropertyTypeInteger),
+                Property("do", kPropertyTypeInteger)
+            }),
+            [this](const PropertyList& props) -> ReturnValue {
+                int a = props["od"].value<int>();
+                int b = props["do"].value<int>();
+                if (b < a) { int t = a; a = b; b = t; }
+                int val = a + (int)(esp_random() % (uint32_t)(b - a + 1));
+                PlayShortClickBeep();
+                if (display_) display_->ShowNotification(("Wylosowano: " + std::to_string(val)).c_str(), 3000);
+                return "Wylosowana liczba to: " + std::to_string(val);
             });
 
         mcp.AddTool("self.device.bateria", "Sprawdza aktualny poziom naladowania baterii urzadzenia.",
@@ -964,6 +1015,7 @@ public:
         InitializeSpi();
         InitializeLcdDisplay();
         InitializeButtons();
+        LoadAlarmsFromNvs();
         InitializeTools();
         InitializeSystemTimer();
         GetBacklight()->SetBrightness(75);
