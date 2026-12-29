@@ -18,6 +18,7 @@
 #include <driver/spi_common.h>
 #include <esp_log.h>
 #include <esp_timer.h>
+#include <esp_wifi.h>
 #include <nvs.h>
 #include <wifi_manager.h>
 #include <lvgl.h>
@@ -34,6 +35,7 @@
 #include <vector>
 #include <cstring>
 #include <cstdio>
+#include <cstdlib>
 #include "M5PM1.h"
 
 #define TAG "M5StackStickS3"
@@ -123,7 +125,6 @@ static void BleStartAdvertise() {
     adv_params.disc_mode = BLE_GAP_DISC_MODE_GEN;
     ble_gap_adv_start(BLE_OWN_ADDR_PUBLIC, nullptr, BLE_HS_FOREVER, &adv_params, BleGapEventCb, nullptr);
 }
-
 static int BleGapEventCb(struct ble_gap_event* event, void* arg) {
     if (event->type == BLE_GAP_EVENT_CONNECT) {
         if (event->connect.status == 0) s_ble_conn_handle = event->connect.conn_handle;
@@ -189,7 +190,11 @@ private:
     esp_timer_handle_t power_save_timer_ = nullptr;
     int64_t timer_end_us_ = 0;
     int idle_seconds_ = 0;
-    bool dimmed_ = false;
+    int dim_level_ = 0;
+    bool silent_mode_ = false;
+    bool sos_mode_ = false;
+    bool sos_phase_ = false;
+    int saved_vol_before_mute_ = 80;
 
     void InitializeI2c() {
         i2c_master_bus_config_t i2c_bus_cfg = {
@@ -235,7 +240,26 @@ private:
         }
     }
 
+    void PlayShortClickBeep() {
+        if (silent_mode_) return;
+        AudioCodec* codec = GetAudioCodec();
+        if (!codec) return;
+        const int sr = AUDIO_OUTPUT_SAMPLE_RATE;
+        std::vector<int16_t> click(sr / 30);
+        int period = sr / 1800;
+        for (size_t i = 0; i < click.size(); i++) {
+            click[i] = ((i % period) < (period / 2)) ? 14000 : -14000;
+        }
+        codec->OutputData(click);
+    }
     void UpdateTimerUiAndPowerSave() {
+        if (sos_mode_ && flashlight_overlay_ != nullptr && display_) {
+            sos_phase_ = !sos_phase_;
+            DisplayLockGuard lock(display_);
+            lv_obj_set_style_bg_color(flashlight_overlay_, sos_phase_ ? lv_color_hex(0xFFFFFF) : lv_color_hex(0xFF0000), 0);
+            GetBacklight()->SetBrightness(100);
+        }
+
         int64_t now = esp_timer_get_time();
         if (timer_end_us_ > 0) {
             int64_t rem_us = timer_end_us_ - now;
@@ -246,6 +270,7 @@ private:
                     if (timer_badge_) { lv_obj_del(timer_badge_); timer_badge_ = nullptr; timer_label_ = nullptr; }
                 }
                 Application::GetInstance().Schedule([this]() {
+                    GetBacklight()->SetBrightness(85);
                     if (display_) display_->ShowNotification("CZAS MINAL! PRZERWA!", 6000);
                     AudioCodec* codec = GetAudioCodec();
                     const int sr = AUDIO_OUTPUT_SAMPLE_RATE;
@@ -284,12 +309,23 @@ private:
         auto state = Application::GetInstance().GetDeviceState();
         if (state == kDeviceStateIdle && timer_end_us_ == 0) {
             idle_seconds_++;
-            if (idle_seconds_ >= 25 && !dimmed_) { dimmed_ = true; GetBacklight()->SetBrightness(15); }
+            if (idle_seconds_ == 20 && dim_level_ < 1) {
+                dim_level_ = 1;
+                GetBacklight()->SetBrightness(12);
+                esp_wifi_set_ps(WIFI_PS_MIN_MODEM);
+            } else if (idle_seconds_ >= 45 && dim_level_ < 2) {
+                dim_level_ = 2;
+                GetBacklight()->SetBrightness(0);
+            }
         } else {
             idle_seconds_ = 0;
-            if (dimmed_) { dimmed_ = false; GetBacklight()->SetBrightness(75); }
+            if (dim_level_ > 0) {
+                dim_level_ = 0;
+                GetBacklight()->SetBrightness(75);
+            }
         }
     }
+
     void InitializeSystemTimer() {
         esp_timer_create_args_t timer_args = {
             .callback = [](void* arg) { static_cast<M5StackStickS3Board*>(arg)->UpdateTimerUiAndPowerSave(); },
@@ -301,7 +337,6 @@ private:
             esp_timer_start_periodic(power_save_timer_, 1000000);
         }
     }
-
     void InitializeIrTx() {
         rmt_tx_channel_config_t tx_cfg = {
             .gpio_num = IR_TX_GPIO,
@@ -438,11 +473,12 @@ private:
                 return "Uruchomiono glosna syrene lokalizacyjna!";
             });
 
-        mcp.AddTool("self.device.latarka", "Wlacza lub wylacza latarke / lampke na ekranie. tryb: biala, ciepla, fioletowa, wylacz.",
+        mcp.AddTool("self.device.latarka", "Wlacza lub wylacza latarke / lampke na ekranie. tryb: biala, ciepla, fioletowa, sos, wylacz.",
             PropertyList({ Property("tryb", kPropertyTypeString) }),
             [this](const PropertyList& props) -> ReturnValue {
                 std::string mode = props["tryb"].value<std::string>();
                 DisplayLockGuard lock(display_);
+                sos_mode_ = false;
                 if (mode == "wylacz" || mode == "off") {
                     if (flashlight_overlay_) { lv_obj_del(flashlight_overlay_); flashlight_overlay_ = nullptr; }
                     GetBacklight()->SetBrightness(75);
@@ -464,11 +500,16 @@ private:
                     GetBacklight()->SetBrightness(90);
                     return "Wlaczono fioletowa lampke nastrojowa.";
                 }
+                if (mode == "sos") {
+                    sos_mode_ = true;
+                    lv_obj_set_style_bg_color(flashlight_overlay_, lv_color_hex(0xFF0000), 0);
+                    GetBacklight()->SetBrightness(100);
+                    return "Wlaczono swiatlo alarmowe SOS.";
+                }
                 lv_obj_set_style_bg_color(flashlight_overlay_, lv_color_hex(0xFFFFFF), 0);
                 GetBacklight()->SetBrightness(100);
                 return "Wlaczono jasna biala latarke.";
             });
-
         mcp.AddTool("self.device.minutnik", "Ustawia minutnik z odliczaniem na ekranie (w minutach, 0 aby anulowac).",
             PropertyList({ Property("minuty", kPropertyTypeInteger) }),
             [this](const PropertyList& props) -> ReturnValue {
@@ -491,6 +532,29 @@ private:
                 if (rem_us <= 0) return "Minutnik wlasnie sie skonczyl.";
                 int total_sec = (int)(rem_us / 1000000LL);
                 return "Do konca zostalo " + std::to_string(total_sec / 60) + " minut i " + std::to_string(total_sec % 60) + " sekund.";
+            });
+
+        mcp.AddTool("self.device.szum_relaks", "Odtwarza kojacy szum do nauki lub zasypiania przez podana liczbe sekund (od 5 do 120).",
+            PropertyList({ Property("sekundy", kPropertyTypeInteger) }),
+            [this](const PropertyList& props) -> ReturnValue {
+                int secs = props["sekundy"].value<int>();
+                if (secs < 5) secs = 5;
+                if (secs > 120) secs = 120;
+                Application::GetInstance().Schedule([this, secs]() {
+                    AudioCodec* codec = GetAudioCodec();
+                    const int sr = AUDIO_OUTPUT_SAMPLE_RATE;
+                    std::vector<int16_t> noise(sr / 2);
+                    int16_t last = 0;
+                    for (int step = 0; step < secs * 2; step++) {
+                        for (size_t i = 0; i < noise.size(); i++) {
+                            int16_t white = (int16_t)((rand() % 6000) - 3000);
+                            last = (int16_t)((last * 7 + white) / 8);
+                            noise[i] = last;
+                        }
+                        if (codec) codec->OutputData(noise);
+                    }
+                });
+                return "Wlaczono kojacy szum na " + std::to_string(secs) + " sekund.";
             });
 
         mcp.AddTool("self.device.bateria", "Sprawdza aktualny poziom naladowania baterii urzadzenia.",
@@ -565,6 +629,7 @@ private:
 
     void InitializeButtons() {
         boot_button_.OnClick([this]() {
+            idle_seconds_ = 0; dim_level_ = 0; sos_mode_ = false;
             if (flashlight_overlay_) {
                 DisplayLockGuard lock(display_);
                 lv_obj_del(flashlight_overlay_);
@@ -572,6 +637,7 @@ private:
                 GetBacklight()->SetBrightness(75);
                 return;
             }
+            GetBacklight()->SetBrightness(75);
             auto& app = Application::GetInstance();
             if (app.GetDeviceState() == kDeviceStateStarting && !WifiManager::GetInstance().IsConnected()) {
                 EnterWifiConfigMode();
@@ -580,15 +646,49 @@ private:
         });
 
         user_button_.OnClick([this]() {
+            idle_seconds_ = 0; dim_level_ = 0;
+            GetBacklight()->SetBrightness(75);
             if (s_ble_conn_handle != BLE_HS_CONN_HANDLE_NONE) {
                 SendBleConsumerKey(0x00E9);
+                PlayShortClickBeep();
                 if (display_) display_->ShowNotification("BT: Zdjecie / Klik!", 1500);
                 return;
             }
             AudioCodec* codec = GetAudioCodec();
-            if (codec) {
+            if (codec && !silent_mode_) {
                 codec->SetOutputVolume(85);
                 codec->AudioCodec::SetOutputVolume(85);
+                PlayShortClickBeep();
+            }
+        });
+
+        user_button_.OnDoubleClick([this]() {
+            idle_seconds_ = 0; dim_level_ = 0; sos_mode_ = false;
+            DisplayLockGuard lock(display_);
+            if (flashlight_overlay_) {
+                lv_obj_del(flashlight_overlay_);
+                flashlight_overlay_ = nullptr;
+                GetBacklight()->SetBrightness(75);
+            } else {
+                flashlight_overlay_ = lv_obj_create(lv_screen_active());
+                lv_obj_set_size(flashlight_overlay_, LV_HOR_RES, LV_VER_RES);
+                lv_obj_set_style_radius(flashlight_overlay_, 0, 0);
+                lv_obj_set_style_border_width(flashlight_overlay_, 0, 0);
+                lv_obj_set_style_bg_color(flashlight_overlay_, lv_color_hex(0xFFB347), 0);
+                GetBacklight()->SetBrightness(85);
+            }
+        });
+
+        user_button_.OnLongPress([this]() {
+            silent_mode_ = !silent_mode_;
+            AudioCodec* codec = GetAudioCodec();
+            if (silent_mode_) {
+                if (codec) { saved_vol_before_mute_ = codec->output_volume(); codec->SetOutputVolume(0); }
+                if (display_) display_->ShowNotification("TRYB CICHY WLACZONY", 2500);
+            } else {
+                if (codec) { codec->SetOutputVolume(saved_vol_before_mute_ > 10 ? saved_vol_before_mute_ : 80); }
+                PlayShortClickBeep();
+                if (display_) display_->ShowNotification("TRYB CICHY WYLACZONY", 2500);
             }
         });
     }
