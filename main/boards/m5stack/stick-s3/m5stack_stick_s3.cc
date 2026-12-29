@@ -58,17 +58,14 @@ static const ble_uuid16_t UUID_REPORT_REF    = BLE_UUID16_INIT(0x2908);
 static const ble_uuid16_t UUID_GAP_DEV_NAME  = BLE_UUID16_INIT(0x2A00);
 
 static const uint8_t s_hid_report_map[] = {
-    // Report ID 1: Multimedia & Aparat (Consumer Control)
     0x05, 0x0C, 0x09, 0x01, 0xA1, 0x01, 0x85, 0x01,
     0x15, 0x00, 0x26, 0xFF, 0x03, 0x19, 0x00, 0x2A, 0xFF, 0x03,
     0x75, 0x10, 0x95, 0x01, 0x81, 0x00, 0xC0,
-    // Report ID 2: Klawiatura (Keyboard)
     0x05, 0x01, 0x09, 0x06, 0xA1, 0x01, 0x85, 0x02,
     0x05, 0x07, 0x19, 0xE0, 0x29, 0xE7, 0x15, 0x00, 0x25, 0x01,
     0x75, 0x01, 0x95, 0x08, 0x81, 0x02, 0x95, 0x01, 0x75, 0x08, 0x81, 0x01,
     0x95, 0x06, 0x75, 0x08, 0x15, 0x00, 0x25, 0x65, 0x05, 0x07,
     0x19, 0x00, 0x29, 0x65, 0x81, 0x00, 0xC0,
-    // Report ID 3: Ekran Dotykowy (Digitizer Touch z Contact Count dla iOS i Android)
     0x05, 0x0D, 0x09, 0x04, 0xA1, 0x01, 0x85, 0x03,
     0x09, 0x22, 0xA1, 0x02,
     0x09, 0x42, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x01, 0x81, 0x02,
@@ -203,6 +200,29 @@ static void SendBleConsumerKey(uint16_t usage) {
     ble_gatts_notify_custom(s_ble_conn_handle, s_hid_consumer_handle, ble_hs_mbuf_from_flat(zero, 2));
 }
 
+static void SendBleKbdKey(uint8_t modifier, uint8_t keycode) {
+    if (s_ble_conn_handle == BLE_HS_CONN_HANDLE_NONE) return;
+    uint8_t buf[8] = {modifier, 0, keycode, 0, 0, 0, 0, 0};
+    ble_gatts_notify_custom(s_ble_conn_handle, s_hid_kbd_handle, ble_hs_mbuf_from_flat(buf, 8));
+    vTaskDelay(pdMS_TO_TICKS(35));
+    uint8_t zero[8] = {0};
+    ble_gatts_notify_custom(s_ble_conn_handle, s_hid_kbd_handle, ble_hs_mbuf_from_flat(zero, 8));
+    vTaskDelay(pdMS_TO_TICKS(25));
+}
+
+static void SendBleTypeText(const std::string& text) {
+    for (char c : text) {
+        uint8_t mod = 0, code = 0;
+        if (c >= 'a' && c <= 'z') { code = 0x04 + (c - 'a'); }
+        else if (c >= 'A' && c <= 'Z') { mod = 0x02; code = 0x04 + (c - 'A'); }
+        else if (c >= '1' && c <= '9') { code = 0x1E + (c - '1'); }
+        else if (c == '0') { code = 0x27; }
+        else if (c == ' ') { code = 0x2C; }
+        if (code != 0) SendBleKbdKey(mod, code);
+    }
+    SendBleKbdKey(0, 0x28);
+}
+
 static void SendBleTouchPoint(bool touch, uint16_t x, uint16_t y) {
     if (s_ble_conn_handle == BLE_HS_CONN_HANDLE_NONE) return;
     uint8_t buf[6] = {
@@ -215,25 +235,34 @@ static void SendBleTouchPoint(bool touch, uint16_t x, uint16_t y) {
 }
 
 static void SendBleTikTokSwipe(bool next_video) {
-    uint16_t start_y = next_video ? 3100 : 900;
-    uint16_t end_y   = next_video ? 900 : 3100;
-    for (int step = 0; step <= 6; step++) {
-        uint16_t y = start_y + ((int)(end_y - start_y) * step) / 6;
+    uint16_t start_y = next_video ? 3300 : 1400;
+    uint16_t end_y   = next_video ? 1400 : 3300;
+    SendBleTouchPoint(true, 2048, start_y);
+    vTaskDelay(pdMS_TO_TICKS(30));
+    for (int step = 1; step <= 10; step++) {
+        uint16_t y = start_y + ((int)(end_y - start_y) * step) / 10;
         SendBleTouchPoint(true, 2048, y);
-        vTaskDelay(pdMS_TO_TICKS(18));
+        vTaskDelay(pdMS_TO_TICKS(16));
     }
     SendBleTouchPoint(false, 2048, end_y);
 }
 
 static void SendBleTikTokLike() {
     for (int tap = 0; tap < 2; tap++) {
-        SendBleTouchPoint(true, 2048, 2048);
+        SendBleTouchPoint(true, 2048, 2200);
         vTaskDelay(pdMS_TO_TICKS(35));
-        SendBleTouchPoint(false, 2048, 2048);
+        SendBleTouchPoint(false, 2048, 2200);
         vTaskDelay(pdMS_TO_TICKS(75));
     }
 }
 
+static void SendBleTikTokSearch(const std::string& query) {
+    SendBleTouchPoint(true, 3720, 420);
+    vTaskDelay(pdMS_TO_TICKS(45));
+    SendBleTouchPoint(false, 3720, 420);
+    vTaskDelay(pdMS_TO_TICKS(650));
+    SendBleTypeText(query);
+}
 static const char* CharToMorse(char c) {
     switch (toupper((unsigned char)c)) {
         case 'A': return ".-";   case 'B': return "-..."; case 'C': return "-.-."; case 'D': return "-..";
@@ -262,6 +291,8 @@ static char MorseToChar(const std::string& code) {
 }
 
 class Sticks3AudioCodec : public Es8311AudioCodec {
+private:
+    int last_hw_vol_ = 55;
 public:
     Sticks3AudioCodec(void* i2c_master_handle, i2c_port_t i2c_port, int input_sample_rate, int output_sample_rate,
         gpio_num_t mclk, gpio_num_t bclk, gpio_num_t ws, gpio_num_t dout, gpio_num_t din,
@@ -272,13 +303,24 @@ public:
     virtual void SetOutputVolume(int volume) override {
         if (s_silent_mode_global) {
             Es8311AudioCodec::SetOutputVolume(0);
+            last_hw_vol_ = 0;
             output_volume_ = 0;
             return;
         }
         if (volume > 100) volume = 100;
         if (volume < 0) volume = 0;
-        int scaled_volume = (int)(volume * 0.95f + 0.5f);
-        Es8311AudioCodec::SetOutputVolume(scaled_volume);
+        int target_hw = (int)(volume * 0.78f + 0.5f);
+        // Lagodne narastanie mocy wzmacniacza (eliminuje skoki pradu i resety Brownout przy 85-100%)
+        while (last_hw_vol_ < target_hw) {
+            last_hw_vol_ += 8;
+            if (last_hw_vol_ > target_hw) last_hw_vol_ = target_hw;
+            Es8311AudioCodec::SetOutputVolume(last_hw_vol_);
+            vTaskDelay(pdMS_TO_TICKS(10));
+        }
+        if (last_hw_vol_ > target_hw) {
+            last_hw_vol_ = target_hw;
+            Es8311AudioCodec::SetOutputVolume(last_hw_vol_);
+        }
         output_volume_ = volume;
         Settings settings("audio", true);
         settings.SetInt("output_volume", volume);
@@ -323,7 +365,7 @@ private:
     bool bt_enabled_ = false;
     bool sos_mode_ = false;
     bool sos_phase_ = false;
-    int saved_vol_before_mute_ = 80;
+    int saved_vol_before_mute_ = 75;
 
     void SaveAlarmsToNvs() {
         nvs_handle_t nvs;
@@ -421,7 +463,7 @@ private:
         const int sr = AUDIO_OUTPUT_SAMPLE_RATE;
         std::vector<int16_t> click(sr / 30);
         int period = sr / 1800;
-        for (size_t i = 0; i < click.size(); i++) click[i] = ((i % period) < (period / 2)) ? 14000 : -14000;
+        for (size_t i = 0; i < click.size(); i++) click[i] = ((i % period) < (period / 2)) ? 12000 : -12000;
         codec->OutputData(click);
     }
 
@@ -450,7 +492,7 @@ private:
             }
         } else {
             if (silent_banner_) { lv_obj_del(silent_banner_); silent_banner_ = nullptr; }
-            if (codec) { codec->SetOutputVolume(saved_vol_before_mute_ > 10 ? saved_vol_before_mute_ : 80); }
+            if (codec) { codec->SetOutputVolume(saved_vol_before_mute_ > 10 ? saved_vol_before_mute_ : 75); }
             PlayShortClickBeep();
             if (display_) display_->ShowNotification("TRYB GLOSOWY AKTYWNY", 2000);
         }
@@ -482,7 +524,7 @@ private:
                             int freqs[6] = { 1760, 2217, 2637, 1760, 2217, 2637 };
                             for (int n = 0; n < 6; n++) {
                                 int period = sr / freqs[n];
-                                for (size_t k = 0; k < melody.size(); k++) melody[k] = ((k % period) < (period / 2)) ? 26000 : -26000;
+                                for (size_t k = 0; k < melody.size(); k++) melody[k] = ((k % period) < (period / 2)) ? 22000 : -22000;
                                 if (codec) codec->OutputData(melody);
                                 vTaskDelay(pdMS_TO_TICKS(80));
                             }
@@ -572,7 +614,7 @@ private:
                     std::vector<int16_t> beep(sr / 5);
                     for (int b = 0; b < 4; b++) {
                         int period = sr / 2200;
-                        for (size_t i = 0; i < beep.size(); i++) beep[i] = ((i % period) < (period / 2)) ? 24000 : -24000;
+                        for (size_t i = 0; i < beep.size(); i++) beep[i] = ((i % period) < (period / 2)) ? 20000 : -20000;
                         if (codec) codec->OutputData(beep);
                         vTaskDelay(pdMS_TO_TICKS(150));
                     }
@@ -734,15 +776,15 @@ private:
                 return "Przycisk " + name + " nie jest jeszcze nauczony.";
             });
 
-        mcp.AddTool("self.device.znajdz_mnie", "Uruchamia glosna 8-sekundowa syrene alarmowa 100% i blyskanie ekranu.",
+        mcp.AddTool("self.device.znajdz_mnie", "Uruchamia glosna 8-sekundowa syrene alarmowa i blyskanie ekranu.",
             PropertyList(),
             [this](const PropertyList& props) -> ReturnValue {
                 Application::GetInstance().Schedule([this]() {
                     bool was_silent = s_silent_mode_global;
                     s_silent_mode_global = false;
                     AudioCodec* codec = GetAudioCodec();
-                    int prev_vol = codec ? codec->output_volume() : 80;
-                    if (codec) { codec->SetOutputVolume(100); codec->AudioCodec::SetOutputVolume(100); }
+                    int prev_vol = codec ? codec->output_volume() : 75;
+                    if (codec) codec->SetOutputVolume(95);
                     if (display_) display_->ShowNotification("ALARM! TUTAJ JESTEM!", 8000);
                     const int sr = AUDIO_OUTPUT_SAMPLE_RATE;
                     std::vector<int16_t> tone(sr / 4);
@@ -750,7 +792,7 @@ private:
                         GetBacklight()->SetBrightness((cycle % 2 == 0) ? 100 : 10);
                         int freq = (cycle % 2 == 0) ? 2600 : 3300;
                         int period = sr / freq;
-                        for (size_t i = 0; i < tone.size(); i++) tone[i] = ((i % period) < (period / 2)) ? 28000 : -28000;
+                        for (size_t i = 0; i < tone.size(); i++) tone[i] = ((i % period) < (period / 2)) ? 22000 : -22000;
                         if (codec) codec->OutputData(tone);
                     }
                     GetBacklight()->SetBrightness(75);
@@ -867,14 +909,17 @@ private:
                 return "Ustawiono odliczanie na " + std::to_string(secs) + " sekund.";
             });
 
-        mcp.AddTool("self.device.minutnik_status", "Sprawdza ile minut i sekund zostalo do konca odliczania.",
-            PropertyList(),
+        mcp.AddTool("self.device.pomodoro",
+            "Uruchamia sesje nauki Pomodoro z paskiem postepu (podaj liczbe minut, domyslnie 25 minut nauki).",
+            PropertyList({ Property("minuty", kPropertyTypeInteger) }),
             [this](const PropertyList& props) -> ReturnValue {
-                if (timer_end_us_ <= 0) return "Nie ma aktywnego minutnika.";
-                int64_t rem_us = timer_end_us_ - esp_timer_get_time();
-                if (rem_us <= 0) return "Odliczanie wlasnie dobieglo konca.";
-                int total_sec = (int)((rem_us + 999999LL) / 1000000LL);
-                return "Do konca zostalo " + std::to_string(total_sec / 60) + " minut i " + std::to_string(total_sec % 60) + " sekund.";
+                int mins = props["minuty"].value<int>();
+                if (mins <= 0) mins = 25;
+                if (mins > 120) mins = 120;
+                timer_total_sec_ = mins * 60;
+                timer_end_us_ = esp_timer_get_time() + (int64_t)timer_total_sec_ * 1000000LL;
+                if (display_) display_->ShowNotification(("POMODORO: " + std::to_string(mins) + " MIN").c_str(), 2500);
+                return "Uruchomiono sesje nauki Pomodoro na " + std::to_string(mins) + " minut.";
             });
 
         mcp.AddTool("self.device.mors",
@@ -937,8 +982,8 @@ private:
                         const int sr = AUDIO_OUTPUT_SAMPLE_RATE;
                         int period = sr / 750;
                         std::vector<int16_t> dit(sr / 14), dah(sr / 5), pause(sr / 14);
-                        for (size_t i = 0; i < dit.size(); i++) dit[i] = ((i % period) < (period / 2)) ? 18000 : -18000;
-                        for (size_t i = 0; i < dah.size(); i++) dah[i] = ((i % period) < (period / 2)) ? 18000 : -18000;
+                        for (size_t i = 0; i < dit.size(); i++) dit[i] = ((i % period) < (period / 2)) ? 16000 : -16000;
+                        for (size_t i = 0; i < dah.size(); i++) dah[i] = ((i % period) < (period / 2)) ? 16000 : -16000;
                         for (char mc : morse_copy) {
                             if (mc == '.') { codec->OutputData(dit); codec->OutputData(pause); }
                             else if (mc == '-') { codec->OutputData(dah); codec->OutputData(pause); }
@@ -1000,7 +1045,7 @@ private:
             });
 
         mcp.AddTool("self.device.karta_nauki",
-            "Wyswietla na ekranie czytelna karte nauki ze wzorem chemicznym, definicja lub slowkiem (tryb: pokaz lub zamknij).",
+            "Wyswietla na ekranie przewijana karte nauki / teleprompter ze wzorem, sciaga lub definicja (tryb: pokaz lub zamknij).",
             PropertyList({
                 Property("tryb", kPropertyTypeString),
                 Property("tresc", kPropertyTypeString)
@@ -1015,7 +1060,7 @@ private:
                 std::string txt = props["tresc"].value<std::string>();
                 if (!study_card_) {
                     study_card_ = lv_obj_create(lv_screen_active());
-                    lv_obj_set_size(study_card_, 126, 145);
+                    lv_obj_set_size(study_card_, 126, 155);
                     lv_obj_center(study_card_);
                     lv_obj_set_style_bg_color(study_card_, lv_color_hex(0x1E1B4B), 0);
                     lv_obj_set_style_border_color(study_card_, lv_color_hex(0xA855F7), 0);
@@ -1023,8 +1068,8 @@ private:
                 }
                 lv_obj_clean(study_card_);
                 lv_obj_t* lbl = lv_label_create(study_card_);
-                lv_obj_set_width(lbl, 114);
-                lv_label_set_long_mode(lbl, LV_LABEL_LONG_WRAP);
+                lv_obj_set_width(lbl, 112);
+                lv_label_set_long_mode(lbl, LV_LABEL_LONG_SCROLL_CIRCULAR);
                 lv_obj_set_style_text_color(lbl, lv_color_hex(0xF8FAFC), 0);
                 lv_label_set_text(lbl, txt.c_str());
                 lv_obj_center(lbl);
@@ -1115,8 +1160,11 @@ private:
             });
 
         mcp.AddTool("self.bluetooth.pilot",
-            "Pilot Bluetooth do telefonu/tabletu (Nieswiszczuk). akcja: zdjecie, nagrywaj, zakoncz_nagrywanie, pauza, nastepny, poprzedni, glosniej, ciszej, tiktok_nastepny, tiktok_poprzedni, tiktok_polub.",
-            PropertyList({ Property("akcja", kPropertyTypeString) }),
+            "Pilot Bluetooth do telefonu/tabletu (Nieswiszczuk). akcja: zdjecie, nagrywaj, zakoncz_nagrywanie, pauza, nastepny, poprzedni, glosniej, ciszej, tiktok_nastepny, tiktok_poprzedni, tiktok_polub, tiktok_szukaj (podaj zapytanie), wstecz.",
+            PropertyList({
+                Property("akcja", kPropertyTypeString),
+                Property("zapytanie", kPropertyTypeString)
+            }),
             [this](const PropertyList& props) -> ReturnValue {
                 if (!bt_enabled_) {
                     SetBluetoothPower(true);
@@ -1126,17 +1174,20 @@ private:
                     return "Telefon nie jest polaczony przez Bluetooth. Wybierz Nieswiszczuk w ustawieniach Bluetooth telefonu.";
                 }
                 std::string act = props["akcja"].value<std::string>();
+                std::string query = props["zapytanie"].value<std::string>();
                 if (act == "pauza" || act == "play_pause")  { SendBleConsumerKey(0x00CD); return "Przelaczono odtwarzanie/pauze."; }
                 if (act == "nastepny" || act == "next")     { SendBleConsumerKey(0x00B5); return "Nastepny utwor."; }
                 if (act == "poprzedni" || act == "prev")    { SendBleConsumerKey(0x00B6); return "Poprzedni utwor."; }
                 if (act == "zdjecie" || act == "nagrywaj" || act == "zakoncz_nagrywanie" || act == "glosniej") {
                     SendBleConsumerKey(0x00E9);
-                    return "Wyslano sygnal migawki aparatu / glosniej do " + std::string(s_peer_device_name) + ".";
+                    return "Wyslano sygnal aparatu / glosniej do " + std::string(s_peer_device_name) + ".";
                 }
                 if (act == "ciszej")                        { SendBleConsumerKey(0x00EA); return "Sciszono telefon."; }
-                if (act == "tiktok_nastepny")               { SendBleTikTokSwipe(true); return "Przewinieto na kolejny filmik gestem dotykowym."; }
-                if (act == "tiktok_poprzedni")              { SendBleTikTokSwipe(false); return "Przewinieto na poprzedni filmik gestem dotykowym."; }
-                if (act == "tiktok_polub")                  { SendBleTikTokLike(); return "Polubiono filmik podwojnym stuknieciem."; }
+                if (act == "tiktok_nastepny")               { SendBleTikTokSwipe(true); return "Przewinieto na kolejny filmik."; }
+                if (act == "tiktok_poprzedni")              { SendBleTikTokSwipe(false); return "Przewinieto na poprzedni filmik."; }
+                if (act == "tiktok_polub")                  { SendBleTikTokLike(); return "Polubiono filmik."; }
+                if (act == "tiktok_szukaj")                 { SendBleTikTokSearch(query); return "Wyszukuje na TikToku: " + query; }
+                if (act == "wstecz")                        { SendBleConsumerKey(0x0224); return "Cofnieto ekran w telefonie."; }
                 return "Nieznana akcja pilota Bluetooth: " + act;
             });
     }
@@ -1213,8 +1264,7 @@ private:
             }
             AudioCodec* codec = GetAudioCodec();
             if (codec && !s_silent_mode_global) {
-                codec->SetOutputVolume(85);
-                codec->AudioCodec::SetOutputVolume(85);
+                codec->SetOutputVolume(80);
                 PlayShortClickBeep();
             }
         });
