@@ -41,6 +41,13 @@ static uint16_t s_ble_conn_handle = BLE_HS_CONN_HANDLE_NONE;
 static uint16_t s_hid_consumer_handle = 0;
 static uint16_t s_hid_kbd_handle = 0;
 
+static const ble_uuid16_t UUID_HID_SVC       = BLE_UUID16_INIT(0x1812);
+static const ble_uuid16_t UUID_HID_INFO      = BLE_UUID16_INIT(0x2A4A);
+static const ble_uuid16_t UUID_HID_MAP       = BLE_UUID16_INIT(0x2A4B);
+static const ble_uuid16_t UUID_HID_PROTO     = BLE_UUID16_INIT(0x2A4E);
+static const ble_uuid16_t UUID_HID_REPORT    = BLE_UUID16_INIT(0x2A4D);
+static const ble_uuid16_t UUID_REPORT_REF    = BLE_UUID16_INIT(0x2908);
+
 static const uint8_t s_hid_report_map[] = {
     0x05, 0x0C, 0x09, 0x01, 0xA1, 0x01, 0x85, 0x01,
     0x15, 0x00, 0x26, 0xFF, 0x03, 0x19, 0x00, 0x2A, 0xFF, 0x03,
@@ -68,31 +75,27 @@ static int HidChrAccessCb(uint16_t conn_handle, uint16_t attr_handle, struct ble
     return 0;
 }
 
+static const struct ble_gatt_dsc_def s_dsc_consumer[] = {
+    { .uuid = &UUID_REPORT_REF.u, .att_flags = BLE_ATT_F_READ, .access_cb = HidChrAccessCb, .arg = (void*)4 },
+    { 0 }
+};
+
+static const struct ble_gatt_dsc_def s_dsc_kbd[] = {
+    { .uuid = &UUID_REPORT_REF.u, .att_flags = BLE_ATT_F_READ, .access_cb = HidChrAccessCb, .arg = (void*)5 },
+    { 0 }
+};
+
+static const struct ble_gatt_chr_def s_hid_chrs[] = {
+    { .uuid = &UUID_HID_INFO.u,   .access_cb = HidChrAccessCb, .arg = (void*)1, .flags = BLE_GATT_CHR_F_READ },
+    { .uuid = &UUID_HID_MAP.u,    .access_cb = HidChrAccessCb, .arg = (void*)2, .flags = BLE_GATT_CHR_F_READ },
+    { .uuid = &UUID_HID_PROTO.u,  .access_cb = HidChrAccessCb, .arg = (void*)3, .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_WRITE_NO_RSP },
+    { .uuid = &UUID_HID_REPORT.u, .access_cb = HidChrAccessCb, .arg = (void*)0, .descriptors = (struct ble_gatt_dsc_def*)s_dsc_consumer, .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_NOTIFY, .val_handle = &s_hid_consumer_handle },
+    { .uuid = &UUID_HID_REPORT.u, .access_cb = HidChrAccessCb, .arg = (void*)0, .descriptors = (struct ble_gatt_dsc_def*)s_dsc_kbd,      .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_NOTIFY, .val_handle = &s_hid_kbd_handle },
+    { 0 }
+};
+
 static const struct ble_gatt_svc_def s_hid_gatt_svcs[] = {
-    {
-        .type = BLE_GATT_SVC_TYPE_PRIMARY,
-        .uuid = BLE_UUID16_DECLARE(0x1812),
-        .characteristics = (struct ble_gatt_chr_def[]) {
-            { .uuid = BLE_UUID16_DECLARE(0x2A4A), .access_cb = HidChrAccessCb, .arg = (void*)1, .flags = BLE_GATT_CHR_F_READ },
-            { .uuid = BLE_UUID16_DECLARE(0x2A4B), .access_cb = HidChrAccessCb, .arg = (void*)2, .flags = BLE_GATT_CHR_F_READ },
-            { .uuid = BLE_UUID16_DECLARE(0x2A4E), .access_cb = HidChrAccessCb, .arg = (void*)3, .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_WRITE_NO_RSP },
-            {
-                .uuid = BLE_UUID16_DECLARE(0x2A4D), .access_cb = HidChrAccessCb, .arg = (void*)0,
-                .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_NOTIFY, .val_handle = &s_hid_consumer_handle,
-                .descriptors = (struct ble_gatt_dsc_def[]) {
-                    { .uuid = BLE_UUID16_DECLARE(0x2908), .att_flags = BLE_ATT_F_READ, .access_cb = HidChrAccessCb, .arg = (void*)4 }, { 0 }
-                }
-            },
-            {
-                .uuid = BLE_UUID16_DECLARE(0x2A4D), .access_cb = HidChrAccessCb, .arg = (void*)0,
-                .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_NOTIFY, .val_handle = &s_hid_kbd_handle,
-                .descriptors = (struct ble_gatt_dsc_def[]) {
-                    { .uuid = BLE_UUID16_DECLARE(0x2908), .att_flags = BLE_ATT_F_READ, .access_cb = HidChrAccessCb, .arg = (void*)5 }, { 0 }
-                }
-            },
-            { 0 }
-        }
-    },
+    { .type = BLE_GATT_SVC_TYPE_PRIMARY, .uuid = &UUID_HID_SVC.u, .characteristics = s_hid_chrs },
     { 0 }
 };
 
@@ -107,8 +110,7 @@ static void BleStartAdvertise() {
     fields.name = (uint8_t*)name;
     fields.name_len = strlen(name);
     fields.name_is_complete = 1;
-    ble_uuid16_t hid_uuid = BLE_UUID16_INIT(0x1812);
-    fields.uuids16 = &hid_uuid;
+    fields.uuids16 = (ble_uuid16_t*)&UUID_HID_SVC;
     fields.num_uuids16 = 1;
     fields.uuids16_is_complete = 1;
     ble_gap_adv_set_fields(&fields);
@@ -191,6 +193,7 @@ private:
     rmt_encoder_handle_t ir_copy_encoder_ = nullptr;
     lv_obj_t* flashlight_overlay_ = nullptr;
     esp_timer_handle_t power_save_timer_ = nullptr;
+    esp_timer_handle_t pomodoro_timer_ = nullptr;
     int idle_seconds_ = 0;
     bool dimmed_ = false;
 
@@ -375,32 +378,33 @@ private:
     void InitializeTools() {
         auto& mcp = McpServer::GetInstance();
 
-        mcp.AddTool("self.ir.learn",
-            "Zapisz przycisk z dowolnego pilota (TV, klimatyzacja, dekoder): tv_power, tv_vol_up, tv_vol_down, tv_ch_up, tv_ch_down, ac_on, ac_off, ac_cooler, ac_warmer, num_0..num_9.",
-            PropertyList({ Property("button_name", kPropertyTypeString) }),
+        mcp.AddTool("self.ir.naucz",
+            "Zapisz przycisk z domowego pilota podczerwieni (TV, klimatyzacja, dekoder). "
+            "Przycisk: tv_power, tv_vol_up, tv_vol_down, tv_ch_up, tv_ch_down, ac_on, ac_off, ac_cooler, ac_warmer, num_0..num_9.",
+            PropertyList({ Property("przycisk", kPropertyTypeString) }),
             [this](const PropertyList& props) -> ReturnValue {
-                std::string name = props["button_name"].value<std::string>();
+                std::string name = props["przycisk"].value<std::string>();
                 if (display_) display_->ShowNotification("Skieruj pilot i kliknij...", 8000);
                 bool ok = LearnAndSaveIr(name);
                 if (display_) display_->ShowNotification(ok ? "Zapisano pilot!" : "Nie wykryto IR", 2500);
-                return ok ? ("Zapisano kod podczerwieni dla: " + name) : "Nie odebrano sygnalu z pilota w 8 sekund.";
+                return ok ? ("Zapisano kod podczerwieni dla przycisku: " + name) : "Nie odebrano sygnalu z pilota w 8 sekund.";
             });
 
-        mcp.AddTool("self.ir.send",
-            "Wyslij zapisany sygnal podczerwieni IR do TV lub klimatyzacji (np. tv_power, tv_vol_up, tv_vol_down, tv_ch_up, tv_ch_down, ac_on, ac_off, ac_cooler, ac_warmer, num_0..num_9).",
-            PropertyList({ Property("button_name", kPropertyTypeString) }),
+        mcp.AddTool("self.ir.wyslij",
+            "Wyslij zapisany sygnal podczerwieni IR do telewizora lub klimatyzacji po nazwie przycisku.",
+            PropertyList({ Property("przycisk", kPropertyTypeString) }),
             [this](const PropertyList& props) -> ReturnValue {
-                std::string name = props["button_name"].value<std::string>();
+                std::string name = props["przycisk"].value<std::string>();
                 if (SendSavedIr(name)) return "Wyslano zapisany sygnal IR: " + name;
-                if (name == "tv_power")   { SendNecIr(0xFB04, 0xF708); return "Wyslano tv_power (NEC)."; }
-                if (name == "tv_vol_up")  { SendNecIr(0xFB04, 0xFD02); return "Wyslano tv_vol_up (NEC)."; }
-                if (name == "tv_vol_down"){ SendNecIr(0xFB04, 0xFC03); return "Wyslano tv_vol_down (NEC)."; }
-                if (name == "tv_ch_up")   { SendNecIr(0xFB04, 0xFF00); return "Wyslano tv_ch_up (NEC)."; }
-                if (name == "tv_ch_down") { SendNecIr(0xFB04, 0xFE01); return "Wyslano tv_ch_down (NEC)."; }
+                if (name == "tv_power")   { SendNecIr(0xFB04, 0xF708); return "Wyslano wlacz/wylacz TV."; }
+                if (name == "tv_vol_up")  { SendNecIr(0xFB04, 0xFD02); return "Podglosniono TV."; }
+                if (name == "tv_vol_down"){ SendNecIr(0xFB04, 0xFC03); return "Sciszono TV."; }
+                if (name == "tv_ch_up")   { SendNecIr(0xFB04, 0xFF00); return "Przelaczono kanal w gore."; }
+                if (name == "tv_ch_down") { SendNecIr(0xFB04, 0xFE01); return "Przelaczono kanal w dol."; }
                 return "Przycisk " + name + " nie jest jeszcze nauczony.";
             });
 
-        mcp.AddTool("self.device.find_me",
+        mcp.AddTool("self.device.znajdz_mnie",
             "Uruchamia bardzo glosna 8-sekundowa syrene alarmowa 100% i blyskanie ekranu, aby znalezc zagubione urzadzenie.",
             PropertyList(),
             [this](const PropertyList& props) -> ReturnValue {
@@ -432,13 +436,13 @@ private:
                 return "Uruchomiono glosna syrene lokalizacyjna!";
             });
 
-        mcp.AddTool("self.device.flashlight",
-            "Wlacza lub wylacza latarke / ciepla lampke nocna na ekranie. Tryby: white (jasna latarka), warm (ciepla lampka do czytania), off (wylacz).",
-            PropertyList({ Property("mode", kPropertyTypeString) }),
+        mcp.AddTool("self.device.latarka",
+            "Wlacza lub wylacza latarke albo ciepla lampke nocna na ekranie. tryb: biala (jasna latarka), ciepla (ciepla lampka do czytania), wylacz.",
+            PropertyList({ Property("tryb", kPropertyTypeString) }),
             [this](const PropertyList& props) -> ReturnValue {
-                std::string mode = props["mode"].value<std::string>();
+                std::string mode = props["tryb"].value<std::string>();
                 DisplayLockGuard lock(display_);
-                if (mode == "off") {
+                if (mode == "wylacz" || mode == "off") {
                     if (flashlight_overlay_) {
                         lv_obj_del(flashlight_overlay_);
                         flashlight_overlay_ = nullptr;
@@ -452,37 +456,76 @@ private:
                     lv_obj_set_style_radius(flashlight_overlay_, 0, 0);
                     lv_obj_set_style_border_width(flashlight_overlay_, 0, 0);
                 }
-                if (mode == "warm") {
+                if (mode == "ciepla" || mode == "warm") {
                     lv_obj_set_style_bg_color(flashlight_overlay_, lv_color_hex(0xFFB347), 0);
                     GetBacklight()->SetBrightness(85);
-                    return "Wlaczono ciepla bursztynowa lampke nocna.";
+                    return "Wlaczono ciepla bursztynowa lampke nocna do czytania.";
                 }
                 lv_obj_set_style_bg_color(flashlight_overlay_, lv_color_hex(0xFFFFFF), 0);
                 GetBacklight()->SetBrightness(100);
                 return "Wlaczono jasna biala latarke.";
             });
 
-        mcp.AddTool("self.bt.remote",
-            "Steruje sparowanym smartfonem lub tabletem (iPhone, Android, iPad) przez Bluetooth: "
-            "photo (zdjecie / nagrywanie wideo), play_pause (Spotify/YouTube), next (nastepny utwor), "
-            "prev (poprzedni utwor), vol_up, vol_down, tiktok_next (kolejna rolka), tiktok_prev (poprzednia rolka).",
-            PropertyList({ Property("action", kPropertyTypeString) }),
+        mcp.AddTool("self.device.minutnik",
+            "Ustawia minutnik / timer nauki Pomodoro na urzadzeniu (w minutach, od 1 do 120).",
+            PropertyList({ Property("minuty", kPropertyTypeInteger) }),
+            [this](const PropertyList& props) -> ReturnValue {
+                int mins = props["minuty"].value<int>();
+                if (mins < 1) mins = 1;
+                if (mins > 120) mins = 120;
+                if (pomodoro_timer_) {
+                    esp_timer_stop(pomodoro_timer_);
+                    esp_timer_delete(pomodoro_timer_);
+                    pomodoro_timer_ = nullptr;
+                }
+                esp_timer_create_args_t t_args = {
+                    .callback = [](void* arg) {
+                        auto* self = static_cast<M5StackStickS3Board*>(arg);
+                        Application::GetInstance().Schedule([self]() {
+                            if (self->display_) self->display_->ShowNotification("CZAS MINAL! PRZERWA!", 6000);
+                            AudioCodec* codec = self->GetAudioCodec();
+                            const int sr = AUDIO_OUTPUT_SAMPLE_RATE;
+                            std::vector<int16_t> beep(sr / 5);
+                            for (int b = 0; b < 4; b++) {
+                                int period = sr / 2200;
+                                for (size_t i = 0; i < beep.size(); i++) beep[i] = ((i % period) < (period / 2)) ? 24000 : -24000;
+                                if (codec) codec->OutputData(beep);
+                                vTaskDelay(pdMS_TO_TICKS(150));
+                            }
+                        });
+                    },
+                    .arg = this,
+                    .dispatch_method = ESP_TIMER_TASK,
+                    .name = "pomodoro"
+                };
+                esp_timer_create(&t_args, &pomodoro_timer_);
+                esp_timer_start_once(pomodoro_timer_, (uint64_t)mins * 60ULL * 1000000ULL);
+                if (display_) display_->ShowNotification("Minutnik: " + std::to_string(mins) + " min", 3000);
+                return "Ustawiono minutnik na " + std::to_string(mins) + " minut.";
+            });
+
+        mcp.AddTool("self.bluetooth.pilot",
+            "Zastepuje pilot Bluetooth do smartfona lub tabletu (iPhone, Android, iPad) sparowanego z Voltar Nieswiszczuk 88. "
+            "akcja: zdjecie (robienie zdjecia / nagrywanie wideo), pauza (Spotify/YouTube), nastepny (nastepny utwor), "
+            "poprzedni (poprzedni utwor), glosniej, ciszej, tiktok_nastepny (kolejna rolka), tiktok_poprzedni (poprzednia rolka), tiktok_polub (polub filmik).",
+            PropertyList({ Property("akcja", kPropertyTypeString) }),
             [this](const PropertyList& props) -> ReturnValue {
                 if (s_ble_conn_handle == BLE_HS_CONN_HANDLE_NONE) {
-                    return "Telefon nie jest polaczony przez Bluetooth. Polacz w ustawieniach telefonu z Voltar Nieswiszczuk 88.";
+                    return "Telefon nie jest polaczony przez Bluetooth. Wejdz w ustawienia Bluetooth w telefonie i wybierz Voltar Nieswiszczuk 88.";
                 }
-                std::string act = props["action"].value<std::string>();
-                if (act == "play_pause") { SendBleConsumerKey(0x00CD); return "Przelaczono odtwarzanie/pauze."; }
-                if (act == "next")       { SendBleConsumerKey(0x00B5); return "Przelaczono na nastepny utwor."; }
-                if (act == "prev")       { SendBleConsumerKey(0x00B6); return "Przelaczono na poprzedni utwor."; }
-                if (act == "photo" || act == "record" || act == "vol_up") {
+                std::string act = props["akcja"].value<std::string>();
+                if (act == "pauza" || act == "play_pause")  { SendBleConsumerKey(0x00CD); return "Przelaczono odtwarzanie/pauze."; }
+                if (act == "nastepny" || act == "next")     { SendBleConsumerKey(0x00B5); return "Przelaczono na nastepny utwor."; }
+                if (act == "poprzedni" || act == "prev")    { SendBleConsumerKey(0x00B6); return "Przelaczono na poprzedni utwor."; }
+                if (act == "zdjecie" || act == "nagrywaj" || act == "glosniej") {
                     SendBleConsumerKey(0x00E9);
-                    return "Wyslano sygnal spustu aparatu / glosniej.";
+                    return "Wykonano akcje (Zdjecie / Nagrywanie / Glosniej).";
                 }
-                if (act == "vol_down")   { SendBleConsumerKey(0x00EA); return "Sciszono telefon."; }
-                if (act == "tiktok_next"){ SendBleKbdKey(0x51); return "Przewinieto na kolejna rolke."; }
-                if (act == "tiktok_prev"){ SendBleKbdKey(0x52); return "Przewinieto na poprzednia rolke."; }
-                return "Nieznana akcja Bluetooth: " + act;
+                if (act == "ciszej")                        { SendBleConsumerKey(0x00EA); return "Sciszono telefon."; }
+                if (act == "tiktok_nastepny")               { SendBleKbdKey(0x51); return "Przewinieto na kolejny filmik."; }
+                if (act == "tiktok_poprzedni")              { SendBleKbdKey(0x52); return "Przewinieto na poprzedni filmik."; }
+                if (act == "tiktok_polub")                  { SendBleKbdKey(0x2C); vTaskDelay(pdMS_TO_TICKS(80)); SendBleKbdKey(0x2C); return "Polubiono filmik."; }
+                return "Nieznana akcja pilota Bluetooth: " + act;
             });
     }
     void InitializeSpi() {
