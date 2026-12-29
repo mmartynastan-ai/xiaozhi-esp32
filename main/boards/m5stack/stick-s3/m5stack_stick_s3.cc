@@ -44,6 +44,7 @@
 static uint16_t s_ble_conn_handle = BLE_HS_CONN_HANDLE_NONE;
 static uint16_t s_hid_consumer_handle = 0;
 static uint16_t s_hid_kbd_handle = 0;
+static uint16_t s_hid_touch_handle = 0;
 static char s_peer_addr_str[32] = "";
 static char s_peer_device_name[48] = "Smartfon / Tablet";
 static bool s_silent_mode_global = false;
@@ -57,14 +58,27 @@ static const ble_uuid16_t UUID_REPORT_REF    = BLE_UUID16_INIT(0x2908);
 static const ble_uuid16_t UUID_GAP_DEV_NAME  = BLE_UUID16_INIT(0x2A00);
 
 static const uint8_t s_hid_report_map[] = {
+    // Report ID 1: Multimedia & Aparat (Consumer Control)
     0x05, 0x0C, 0x09, 0x01, 0xA1, 0x01, 0x85, 0x01,
     0x15, 0x00, 0x26, 0xFF, 0x03, 0x19, 0x00, 0x2A, 0xFF, 0x03,
     0x75, 0x10, 0x95, 0x01, 0x81, 0x00, 0xC0,
+    // Report ID 2: Klawiatura (Keyboard)
     0x05, 0x01, 0x09, 0x06, 0xA1, 0x01, 0x85, 0x02,
     0x05, 0x07, 0x19, 0xE0, 0x29, 0xE7, 0x15, 0x00, 0x25, 0x01,
     0x75, 0x01, 0x95, 0x08, 0x81, 0x02, 0x95, 0x01, 0x75, 0x08, 0x81, 0x01,
     0x95, 0x06, 0x75, 0x08, 0x15, 0x00, 0x25, 0x65, 0x05, 0x07,
-    0x19, 0x00, 0x29, 0x65, 0x81, 0x00, 0xC0
+    0x19, 0x00, 0x29, 0x65, 0x81, 0x00, 0xC0,
+    // Report ID 3: Ekran Dotykowy (Digitizer Touch z Contact Count dla iOS i Android)
+    0x05, 0x0D, 0x09, 0x04, 0xA1, 0x01, 0x85, 0x03,
+    0x09, 0x22, 0xA1, 0x02,
+    0x09, 0x42, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x01, 0x81, 0x02,
+    0x75, 0x07, 0x95, 0x01, 0x81, 0x03,
+    0x05, 0x01, 0x09, 0x30, 0x26, 0xFF, 0x0F, 0x75, 0x10, 0x95, 0x01, 0x81, 0x02,
+    0x09, 0x31, 0x26, 0xFF, 0x0F, 0x75, 0x10, 0x95, 0x01, 0x81, 0x02,
+    0xC0,
+    0x05, 0x0D, 0x09, 0x54, 0x15, 0x00, 0x25, 0x05, 0x75, 0x08, 0x95, 0x01, 0x81, 0x02,
+    0x09, 0x55, 0x25, 0x05, 0xB1, 0x02,
+    0xC0
 };
 
 static const uint8_t s_hid_info[] = { 0x11, 0x01, 0x00, 0x01 };
@@ -80,6 +94,7 @@ static int HidChrAccessCb(uint16_t conn_handle, uint16_t attr_handle, struct ble
     }
     if (id == 4) { static const uint8_t ref[] = {1, 1}; return os_mbuf_append(ctxt->om, ref, 2) == 0 ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES; }
     if (id == 5) { static const uint8_t ref[] = {2, 1}; return os_mbuf_append(ctxt->om, ref, 2) == 0 ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES; }
+    if (id == 6) { static const uint8_t ref[] = {3, 1}; return os_mbuf_append(ctxt->om, ref, 2) == 0 ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES; }
     return 0;
 }
 static const struct ble_gatt_dsc_def s_dsc_consumer[] = {
@@ -92,12 +107,18 @@ static const struct ble_gatt_dsc_def s_dsc_kbd[] = {
     { 0 }
 };
 
+static const struct ble_gatt_dsc_def s_dsc_touch[] = {
+    { .uuid = &UUID_REPORT_REF.u, .att_flags = BLE_ATT_F_READ, .access_cb = HidChrAccessCb, .arg = (void*)6 },
+    { 0 }
+};
+
 static const struct ble_gatt_chr_def s_hid_chrs[] = {
     { .uuid = &UUID_HID_INFO.u,   .access_cb = HidChrAccessCb, .arg = (void*)1, .flags = BLE_GATT_CHR_F_READ },
     { .uuid = &UUID_HID_MAP.u,    .access_cb = HidChrAccessCb, .arg = (void*)2, .flags = BLE_GATT_CHR_F_READ },
     { .uuid = &UUID_HID_PROTO.u,  .access_cb = HidChrAccessCb, .arg = (void*)3, .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_WRITE_NO_RSP },
     { .uuid = &UUID_HID_REPORT.u, .access_cb = HidChrAccessCb, .arg = (void*)0, .descriptors = (struct ble_gatt_dsc_def*)s_dsc_consumer, .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_NOTIFY, .val_handle = &s_hid_consumer_handle },
     { .uuid = &UUID_HID_REPORT.u, .access_cb = HidChrAccessCb, .arg = (void*)0, .descriptors = (struct ble_gatt_dsc_def*)s_dsc_kbd,      .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_NOTIFY, .val_handle = &s_hid_kbd_handle },
+    { .uuid = &UUID_HID_REPORT.u, .access_cb = HidChrAccessCb, .arg = (void*)0, .descriptors = (struct ble_gatt_dsc_def*)s_dsc_touch,    .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_NOTIFY, .val_handle = &s_hid_touch_handle },
     { 0 }
 };
 
@@ -182,13 +203,35 @@ static void SendBleConsumerKey(uint16_t usage) {
     ble_gatts_notify_custom(s_ble_conn_handle, s_hid_consumer_handle, ble_hs_mbuf_from_flat(zero, 2));
 }
 
-static void SendBleKbdKey(uint8_t keycode) {
+static void SendBleTouchPoint(bool touch, uint16_t x, uint16_t y) {
     if (s_ble_conn_handle == BLE_HS_CONN_HANDLE_NONE) return;
-    uint8_t buf[8] = {0, 0, keycode, 0, 0, 0, 0, 0};
-    ble_gatts_notify_custom(s_ble_conn_handle, s_hid_kbd_handle, ble_hs_mbuf_from_flat(buf, 8));
-    vTaskDelay(pdMS_TO_TICKS(65));
-    uint8_t zero[8] = {0};
-    ble_gatts_notify_custom(s_ble_conn_handle, s_hid_kbd_handle, ble_hs_mbuf_from_flat(zero, 8));
+    uint8_t buf[6] = {
+        (uint8_t)(touch ? 1 : 0),
+        (uint8_t)(x & 0xFF), (uint8_t)(x >> 8),
+        (uint8_t)(y & 0xFF), (uint8_t)(y >> 8),
+        (uint8_t)(touch ? 1 : 0)
+    };
+    ble_gatts_notify_custom(s_ble_conn_handle, s_hid_touch_handle, ble_hs_mbuf_from_flat(buf, 6));
+}
+
+static void SendBleTikTokSwipe(bool next_video) {
+    uint16_t start_y = next_video ? 3100 : 900;
+    uint16_t end_y   = next_video ? 900 : 3100;
+    for (int step = 0; step <= 6; step++) {
+        uint16_t y = start_y + ((int)(end_y - start_y) * step) / 6;
+        SendBleTouchPoint(true, 2048, y);
+        vTaskDelay(pdMS_TO_TICKS(18));
+    }
+    SendBleTouchPoint(false, 2048, end_y);
+}
+
+static void SendBleTikTokLike() {
+    for (int tap = 0; tap < 2; tap++) {
+        SendBleTouchPoint(true, 2048, 2048);
+        vTaskDelay(pdMS_TO_TICKS(35));
+        SendBleTouchPoint(false, 2048, 2048);
+        vTaskDelay(pdMS_TO_TICKS(75));
+    }
 }
 
 static const char* CharToMorse(char c) {
@@ -270,8 +313,11 @@ private:
     esp_timer_handle_t power_save_timer_ = nullptr;
     DailyAlarm alarms_[4];
     int64_t timer_end_us_ = 0;
+    int64_t stopwatch_start_us_ = 0;
+    int64_t stopwatch_accum_us_ = 0;
     int timer_total_sec_ = 0;
     int idle_seconds_ = 0;
+    int keepalive_ticks_ = 0;
     int dim_level_ = 0;
     bool bt_initialized_ = false;
     bool bt_enabled_ = false;
@@ -329,6 +375,7 @@ private:
     }
     void SetBluetoothPower(bool enable) {
         if (enable) {
+            esp_wifi_set_ps(WIFI_PS_NONE);
             if (!bt_initialized_) {
                 if (nimble_port_init() == ESP_OK) {
                     ble_hs_cfg.sync_cb = BleOnSync;
@@ -358,10 +405,12 @@ private:
                 s_ble_conn_handle = BLE_HS_CONN_HANDLE_NONE;
             }
             ble_gap_adv_stop();
-            if (display_) {
-                DisplayLockGuard lock(display_);
-                if (bt_badge_) { lv_obj_del(bt_badge_); bt_badge_ = nullptr; bt_label_ = nullptr; }
-            }
+            Application::GetInstance().Schedule([this]() {
+                if (display_) {
+                    DisplayLockGuard lock(display_);
+                    if (bt_badge_) { lv_obj_del(bt_badge_); bt_badge_ = nullptr; bt_label_ = nullptr; }
+                }
+            });
         }
     }
 
@@ -407,6 +456,14 @@ private:
         }
     }
     void UpdateTimerUiAndPowerSave() {
+        keepalive_ticks_++;
+        if (keepalive_ticks_ >= 15 && pmic_) {
+            keepalive_ticks_ = 0;
+            pmic_->setChargeEnable(true);
+            pmic_->digitalWrite(2, HIGH);
+            pmic_->digitalWrite(3, HIGH);
+        }
+
         time_t now_ts = time(nullptr);
         struct tm tm_now;
         if (localtime_r(&now_ts, &tm_now) && tm_now.tm_year > 120) {
@@ -435,96 +492,104 @@ private:
             }
         }
 
-        if (sos_mode_ && flashlight_overlay_ != nullptr && display_) {
-            sos_phase_ = !sos_phase_;
-            DisplayLockGuard lock(display_);
-            lv_obj_set_style_bg_color(flashlight_overlay_, sos_phase_ ? lv_color_hex(0xFFFFFF) : lv_color_hex(0xFF0000), 0);
-            GetBacklight()->SetBrightness(100);
-        }
-
-        if (bt_enabled_ && display_) {
-            DisplayLockGuard lock(display_);
-            if (!bt_badge_) {
-                bt_badge_ = lv_obj_create(lv_screen_active());
-                lv_obj_set_size(bt_badge_, 131, 18);
-                lv_obj_align(bt_badge_, LV_ALIGN_TOP_MID, 0, 24);
-                lv_obj_set_style_bg_color(bt_badge_, lv_color_hex(0x0284C7), 0);
-                lv_obj_set_style_bg_opa(bt_badge_, LV_OPA_90, 0);
-                lv_obj_set_style_border_width(bt_badge_, 0, 0);
-                lv_obj_set_style_radius(bt_badge_, 6, 0);
-                lv_obj_set_style_pad_all(bt_badge_, 0, 0);
-                bt_label_ = lv_label_create(bt_badge_);
-                lv_obj_set_style_text_color(bt_label_, lv_color_hex(0xFFFFFF), 0);
-                lv_obj_center(bt_label_);
-            }
-            if (bt_label_) {
-                char bt_txt[64];
-                if (s_ble_conn_handle != BLE_HS_CONN_HANDLE_NONE) snprintf(bt_txt, sizeof(bt_txt), "BT: %s", s_peer_device_name);
-                else snprintf(bt_txt, sizeof(bt_txt), "BT: Nieswiszczuk");
-                lv_label_set_text(bt_label_, bt_txt);
-            }
-        }
-
         int64_t now = esp_timer_get_time();
-        if (timer_end_us_ > 0) {
-            int64_t rem_us = timer_end_us_ - now;
-            int rem_sec = (rem_us > 0) ? (int)((rem_us + 999999LL) / 1000000LL) : 0;
-            if (display_) {
-                char buf[24];
-                snprintf(buf, sizeof(buf), "%02d:%02d", rem_sec / 60, rem_sec % 60);
+        bool need_ui = (sos_mode_ && flashlight_overlay_ != nullptr) || (bt_enabled_ && bt_badge_ == nullptr) || (timer_end_us_ > 0);
+        if (need_ui && display_) {
+            Application::GetInstance().Schedule([this, now]() {
+                if (!display_) return;
                 DisplayLockGuard lock(display_);
-                if (!timer_panel_) {
-                    timer_panel_ = lv_obj_create(lv_screen_active());
-                    lv_obj_set_size(timer_panel_, 131, 24);
-                    lv_obj_align(timer_panel_, LV_ALIGN_TOP_MID, 0, bt_enabled_ ? 44 : 26);
-                    lv_obj_set_style_bg_color(timer_panel_, lv_color_hex(0x161622), 0);
-                    lv_obj_set_style_bg_opa(timer_panel_, LV_OPA_90, 0);
-                    lv_obj_set_style_border_width(timer_panel_, 0, 0);
-                    lv_obj_set_style_radius(timer_panel_, 6, 0);
-                    lv_obj_set_style_pad_all(timer_panel_, 2, 0);
-
-                    timer_bar_ = lv_bar_create(timer_panel_);
-                    lv_obj_set_size(timer_bar_, 78, 10);
-                    lv_obj_align(timer_bar_, LV_ALIGN_LEFT_MID, 4, 0);
-                    lv_bar_set_range(timer_bar_, 0, timer_total_sec_ > 0 ? timer_total_sec_ : 1);
-                    lv_obj_set_style_bg_color(timer_bar_, lv_color_hex(0x333344), LV_PART_MAIN);
-                    lv_obj_set_style_bg_color(timer_bar_, lv_color_hex(0xFFB347), LV_PART_INDICATOR);
-
-                    timer_label_ = lv_label_create(timer_panel_);
-                    lv_obj_align(timer_label_, LV_ALIGN_RIGHT_MID, -4, 0);
-                    lv_obj_set_style_text_color(timer_label_, lv_color_hex(0xFFFFFF), 0);
+                if (sos_mode_ && flashlight_overlay_ != nullptr) {
+                    sos_phase_ = !sos_phase_;
+                    lv_obj_set_style_bg_color(flashlight_overlay_, sos_phase_ ? lv_color_hex(0xFFFFFF) : lv_color_hex(0xFF0000), 0);
+                    GetBacklight()->SetBrightness(100);
                 }
-                if (timer_bar_) lv_bar_set_value(timer_bar_, rem_sec, LV_ANIM_OFF);
-                if (timer_label_) lv_label_set_text(timer_label_, buf);
-            }
+                if (bt_enabled_) {
+                    if (!bt_badge_) {
+                        bt_badge_ = lv_obj_create(lv_screen_active());
+                        lv_obj_set_size(bt_badge_, 131, 18);
+                        lv_obj_align(bt_badge_, LV_ALIGN_TOP_MID, 0, 24);
+                        lv_obj_set_style_bg_color(bt_badge_, lv_color_hex(0x0284C7), 0);
+                        lv_obj_set_style_bg_opa(bt_badge_, LV_OPA_90, 0);
+                        lv_obj_set_style_border_width(bt_badge_, 0, 0);
+                        lv_obj_set_style_radius(bt_badge_, 6, 0);
+                        lv_obj_set_style_pad_all(bt_badge_, 0, 0);
+                        bt_label_ = lv_label_create(bt_badge_);
+                        lv_obj_set_style_text_color(bt_label_, lv_color_hex(0xFFFFFF), 0);
+                        lv_obj_center(bt_label_);
+                    }
+                    if (bt_label_) {
+                        char bt_txt[64];
+                        if (s_ble_conn_handle != BLE_HS_CONN_HANDLE_NONE) snprintf(bt_txt, sizeof(bt_txt), "BT: %s", s_peer_device_name);
+                        else snprintf(bt_txt, sizeof(bt_txt), "BT: Nieswiszczuk");
+                        lv_label_set_text(bt_label_, bt_txt);
+                    }
+                }
+                if (timer_end_us_ > 0) {
+                    int64_t rem_us = timer_end_us_ - now;
+                    int rem_sec = (rem_us > 0) ? (int)((rem_us + 999999LL) / 1000000LL) : 0;
+                    char buf[24];
+                    snprintf(buf, sizeof(buf), "%02d:%02d", rem_sec / 60, rem_sec % 60);
+                    if (!timer_panel_) {
+                        timer_panel_ = lv_obj_create(lv_screen_active());
+                        lv_obj_set_size(timer_panel_, 131, 24);
+                        lv_obj_align(timer_panel_, LV_ALIGN_TOP_MID, 0, bt_enabled_ ? 44 : 26);
+                        lv_obj_set_style_bg_color(timer_panel_, lv_color_hex(0x161622), 0);
+                        lv_obj_set_style_bg_opa(timer_panel_, LV_OPA_90, 0);
+                        lv_obj_set_style_border_width(timer_panel_, 0, 0);
+                        lv_obj_set_style_radius(timer_panel_, 6, 0);
+                        lv_obj_set_style_pad_all(timer_panel_, 2, 0);
 
-            if (rem_sec <= 0) {
-                timer_end_us_ = 0;
-                Application::GetInstance().Schedule([this]() {
-                    vTaskDelay(pdMS_TO_TICKS(600));
-                    if (display_) {
-                        DisplayLockGuard lock(display_);
-                        if (timer_panel_) { lv_obj_del(timer_panel_); timer_panel_ = nullptr; timer_bar_ = nullptr; timer_label_ = nullptr; }
-                        display_->ShowNotification("00:00 KONIEC CZASU!", 5000);
+                        timer_bar_ = lv_bar_create(timer_panel_);
+                        lv_obj_set_size(timer_bar_, 78, 10);
+                        lv_obj_align(timer_bar_, LV_ALIGN_LEFT_MID, 4, 0);
+                        lv_bar_set_range(timer_bar_, 0, timer_total_sec_ > 0 ? timer_total_sec_ : 1);
+                        lv_obj_set_style_bg_color(timer_bar_, lv_color_hex(0x333344), LV_PART_MAIN);
+                        lv_obj_set_style_bg_color(timer_bar_, lv_color_hex(0xFFB347), LV_PART_INDICATOR);
+
+                        timer_label_ = lv_label_create(timer_panel_);
+                        lv_obj_align(timer_label_, LV_ALIGN_RIGHT_MID, -4, 0);
+                        lv_obj_set_style_text_color(timer_label_, lv_color_hex(0xFFFFFF), 0);
                     }
-                    GetBacklight()->SetBrightness(85);
-                    if (!s_silent_mode_global) {
-                        AudioCodec* codec = GetAudioCodec();
-                        const int sr = AUDIO_OUTPUT_SAMPLE_RATE;
-                        std::vector<int16_t> beep(sr / 5);
-                        for (int b = 0; b < 4; b++) {
-                            int period = sr / 2200;
-                            for (size_t i = 0; i < beep.size(); i++) beep[i] = ((i % period) < (period / 2)) ? 24000 : -24000;
-                            if (codec) codec->OutputData(beep);
-                            vTaskDelay(pdMS_TO_TICKS(150));
-                        }
+                    if (timer_bar_) lv_bar_set_value(timer_bar_, rem_sec, LV_ANIM_OFF);
+                    if (timer_label_) lv_label_set_text(timer_label_, buf);
+                }
+            });
+        }
+
+        if (timer_end_us_ > 0 && (timer_end_us_ - now) <= 0) {
+            timer_end_us_ = 0;
+            Application::GetInstance().Schedule([this]() {
+                vTaskDelay(pdMS_TO_TICKS(500));
+                if (display_) {
+                    DisplayLockGuard lock(display_);
+                    if (timer_panel_) { lv_obj_del(timer_panel_); timer_panel_ = nullptr; timer_bar_ = nullptr; timer_label_ = nullptr; }
+                    display_->ShowNotification("00:00 KONIEC CZASU!", 5000);
+                }
+                GetBacklight()->SetBrightness(85);
+                if (!s_silent_mode_global) {
+                    AudioCodec* codec = GetAudioCodec();
+                    const int sr = AUDIO_OUTPUT_SAMPLE_RATE;
+                    std::vector<int16_t> beep(sr / 5);
+                    for (int b = 0; b < 4; b++) {
+                        int period = sr / 2200;
+                        for (size_t i = 0; i < beep.size(); i++) beep[i] = ((i % period) < (period / 2)) ? 24000 : -24000;
+                        if (codec) codec->OutputData(beep);
+                        vTaskDelay(pdMS_TO_TICKS(150));
                     }
-                });
-            }
+                }
+            });
         }
 
         if (flashlight_overlay_ != nullptr || morse_panel_ != nullptr || study_card_ != nullptr) return;
+        int lvl = 0; bool chg = false, dis = false;
+        GetBatteryLevel(lvl, chg, dis);
         auto state = Application::GetInstance().GetDeviceState();
+        if (chg || bt_enabled_) {
+            esp_wifi_set_ps(WIFI_PS_NONE);
+            idle_seconds_ = 0;
+            if (dim_level_ > 0) { dim_level_ = 0; GetBacklight()->SetBrightness(75); }
+            return;
+        }
         if (state == kDeviceStateIdle && timer_end_us_ == 0) {
             idle_seconds_++;
             if (idle_seconds_ == 20 && dim_level_ < 1) {
@@ -534,14 +599,13 @@ private:
             } else if (idle_seconds_ >= 45 && dim_level_ < 2) {
                 dim_level_ = 2;
                 GetBacklight()->SetBrightness(0);
-                esp_wifi_set_ps(WIFI_PS_MAX_MODEM);
+                esp_wifi_set_ps(WIFI_PS_MIN_MODEM);
             }
         } else {
             idle_seconds_ = 0;
             if (dim_level_ > 0) {
                 dim_level_ = 0;
                 GetBacklight()->SetBrightness(75);
-                esp_wifi_set_ps(WIFI_PS_MIN_MODEM);
             }
         }
     }
@@ -884,6 +948,57 @@ private:
                 }
                 return (mode == "odkoduj" ? "Odkodowana wiadomosc: " : "Zakodowano na ekranie: ") + out;
             });
+        mcp.AddTool("self.device.stoper",
+            "Stoper / miernik czasu treningu lub arkusza (akcja: start, stop, wynik, zeruj).",
+            PropertyList({ Property("akcja", kPropertyTypeString) }),
+            [this](const PropertyList& props) -> ReturnValue {
+                std::string act = props["akcja"].value<std::string>();
+                int64_t now = esp_timer_get_time();
+                if (act == "start") {
+                    if (stopwatch_start_us_ == 0) stopwatch_start_us_ = now;
+                    PlayShortClickBeep();
+                    return "Stoper uruchomiony.";
+                }
+                if (act == "stop") {
+                    if (stopwatch_start_us_ > 0) {
+                        stopwatch_accum_us_ += (now - stopwatch_start_us_);
+                        stopwatch_start_us_ = 0;
+                    }
+                    PlayShortClickBeep();
+                }
+                if (act == "zeruj" || act == "reset") {
+                    stopwatch_start_us_ = 0;
+                    stopwatch_accum_us_ = 0;
+                    return "Stoper wyzerowany.";
+                }
+                int64_t total_us = stopwatch_accum_us_ + (stopwatch_start_us_ > 0 ? (now - stopwatch_start_us_) : 0);
+                int total_sec = (int)(total_us / 1000000LL);
+                int tenths = (int)((total_us % 1000000LL) / 100000LL);
+                char buf[48];
+                snprintf(buf, sizeof(buf), "Czas stopera: %d min %d,%d sek.", total_sec / 60, total_sec % 60, tenths);
+                if (display_) display_->ShowNotification(buf, 3000);
+                return std::string(buf);
+            });
+
+        mcp.AddTool("self.device.oddech",
+            "Uruchamia 32-sekundowe cwiczenie oddechowe antystresowe 4-4-4-4 z wizualizacja na ekranie.",
+            PropertyList(),
+            [this](const PropertyList& props) -> ReturnValue {
+                Application::GetInstance().Schedule([this]() {
+                    if (!display_) return;
+                    const char* steps[4] = { "WDECH (4s)...", "ZATRZYMAJ (4s)...", "WYDECH (4s)...", "PAUZA (4s)..." };
+                    for (int round = 0; round < 2; round++) {
+                        for (int s = 0; s < 4; s++) {
+                            display_->ShowNotification(steps[s], 3900);
+                            PlayShortClickBeep();
+                            vTaskDelay(pdMS_TO_TICKS(4000));
+                        }
+                    }
+                    display_->ShowNotification("SWIETNIE! PELEN SPOKOJ!", 3000);
+                });
+                return "Rozpoczynam cwiczenie oddechowe cztery cztery cztery cztery na ekranie.";
+            });
+
         mcp.AddTool("self.device.karta_nauki",
             "Wyswietla na ekranie czytelna karte nauki ze wzorem chemicznym, definicja lub slowkiem (tryb: pokaz lub zamknij).",
             PropertyList({
@@ -978,7 +1093,6 @@ private:
                 if (!GetBatteryLevel(lvl, chg, dis)) return "Nie udalo sie odczytac poziomu baterii.";
                 return "Poziom baterii wynosi " + std::to_string(lvl) + " procent. " + (chg ? "Urzadzenie jest teraz ladowane." : "Praca na baterii.");
             });
-
         mcp.AddTool("self.bluetooth.zasilanie",
             "Wlacza lub wylacza modul Bluetooth w urzadzeniu (stan: wlacz lub wylacz). Wylaczenie oszczedza baterie.",
             PropertyList({ Property("stan", kPropertyTypeString) }),
@@ -1020,9 +1134,9 @@ private:
                     return "Wyslano sygnal migawki aparatu / glosniej do " + std::string(s_peer_device_name) + ".";
                 }
                 if (act == "ciszej")                        { SendBleConsumerKey(0x00EA); return "Sciszono telefon."; }
-                if (act == "tiktok_nastepny")               { SendBleKbdKey(0x51); return "Przewinieto na kolejny filmik."; }
-                if (act == "tiktok_poprzedni")              { SendBleKbdKey(0x52); return "Przewinieto na poprzedni filmik."; }
-                if (act == "tiktok_polub")                  { SendBleKbdKey(0x2C); vTaskDelay(pdMS_TO_TICKS(80)); SendBleKbdKey(0x2C); return "Polubiono filmik."; }
+                if (act == "tiktok_nastepny")               { SendBleTikTokSwipe(true); return "Przewinieto na kolejny filmik gestem dotykowym."; }
+                if (act == "tiktok_poprzedni")              { SendBleTikTokSwipe(false); return "Przewinieto na poprzedni filmik gestem dotykowym."; }
+                if (act == "tiktok_polub")                  { SendBleTikTokLike(); return "Polubiono filmik podwojnym stuknieciem."; }
                 return "Nieznana akcja pilota Bluetooth: " + act;
             });
     }
@@ -1142,7 +1256,7 @@ public:
         LoadAlarmsFromNvs();
         InitializeTools();
         InitializeSystemTimer();
-        esp_wifi_set_ps(WIFI_PS_MIN_MODEM);
+        esp_wifi_set_ps(WIFI_PS_NONE);
         GetBacklight()->SetBrightness(75);
     }
 
