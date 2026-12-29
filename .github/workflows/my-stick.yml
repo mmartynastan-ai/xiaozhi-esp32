@@ -28,6 +28,6 @@ jobs:
             releases/*m5stack-stick-s3*.zip
             build/srmodels/srmodels.bin
             build/generated_assets.bin
-          if-no-files-found: ignore
+          if-no-files-found: warn
           overwrite: true
 
