@@ -21,9 +21,13 @@ jobs:
           python scripts/build.py m5stack/stick-s3 --language pl-PL --wake-word-display-name "Nieświszczuk osiem osiem" --zip
 
 
-      - uses: actions/upload-artifact@v7
+       - uses: actions/upload-artifact@v7
         with:
           name: xiaozhi_m5stack-stick-s3
-          path: releases/*m5stack-stick-s3*.zip
-          if-no-files-found: error
+          path: |
+            releases/*m5stack-stick-s3*.zip
+            build/srmodels/srmodels.bin
+            build/generated_assets.bin
+          if-no-files-found: ignore
           overwrite: true
+
