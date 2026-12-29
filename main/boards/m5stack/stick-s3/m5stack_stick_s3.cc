@@ -106,7 +106,7 @@ static void BleStartAdvertise() {
     fields.flags = BLE_HS_ADV_F_DISC_GEN | BLE_HS_ADV_F_BREDR_UNSUP;
     fields.appearance = 0x03C1;
     fields.appearance_is_present = 1;
-    const char* name = "Voltar Nieswiszczuk 88";
+    const char* name = "Nieswiszczuk";
     fields.name = (uint8_t*)name;
     fields.name_len = strlen(name);
     fields.name_is_complete = 1;
@@ -236,7 +236,7 @@ private:
             ble_svc_dis_init();
             ble_gatts_count_cfg(s_hid_gatt_svcs);
             ble_gatts_add_svcs(s_hid_gatt_svcs);
-            ble_svc_gap_device_name_set("Voltar Nieswiszczuk 88");
+            ble_svc_gap_device_name_set("Nieswiszczuk");
             nimble_port_freertos_init(BleHostTask);
         }
     }
