@@ -49,4 +49,8 @@
 // PMIC PM1 address
 #define PM1_I2C_ADDR 0x6E
 
+// Infrared TX & RX pins (M5StickS3)
+#define IR_TX_GPIO              GPIO_NUM_46
+#define IR_RX_GPIO              GPIO_NUM_42
+
 #endif // _BOARD_CONFIG_H_
