@@ -41,7 +41,6 @@
 #include "M5PM1.h"
 
 #define TAG "M5StackStickS3"
-
 static uint16_t s_ble_conn_handle = BLE_HS_CONN_HANDLE_NONE;
 static uint16_t s_hid_consumer_handle = 0;
 static uint16_t s_hid_kbd_handle = 0;
@@ -69,6 +68,7 @@ static const uint8_t s_hid_report_map[] = {
 
 static const uint8_t s_hid_info[] = { 0x11, 0x01, 0x00, 0x01 };
 static uint8_t s_hid_protocol_mode = 1;
+
 static int HidChrAccessCb(uint16_t conn_handle, uint16_t attr_handle, struct ble_gatt_access_ctxt* ctxt, void* arg) {
     int id = (int)(intptr_t)arg;
     if (id == 1) return os_mbuf_append(ctxt->om, s_hid_info, sizeof(s_hid_info)) == 0 ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES;
@@ -81,7 +81,6 @@ static int HidChrAccessCb(uint16_t conn_handle, uint16_t attr_handle, struct ble
     if (id == 5) { static const uint8_t ref[] = {2, 1}; return os_mbuf_append(ctxt->om, ref, 2) == 0 ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES; }
     return 0;
 }
-
 static const struct ble_gatt_dsc_def s_dsc_consumer[] = {
     { .uuid = &UUID_REPORT_REF.u, .att_flags = BLE_ATT_F_READ, .access_cb = HidChrAccessCb, .arg = (void*)4 },
     { 0 }
@@ -214,9 +213,7 @@ static char MorseToChar(const std::string& code) {
         "-----",".----","..---","...--","....-",".....","-....","--...","---..","----."
     };
     const char* chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
-    for (int i = 0; i < 36; i++) {
-        if (code == table[i]) return chars[i];
-    }
+    for (int i = 0; i < 36; i++) { if (code == table[i]) return chars[i]; }
     return '?';
 }
 
@@ -257,6 +254,9 @@ private:
     rmt_encoder_handle_t ir_copy_encoder_ = nullptr;
     lv_obj_t* flashlight_overlay_ = nullptr;
     lv_obj_t* morse_panel_ = nullptr;
+    lv_obj_t* study_card_ = nullptr;
+    lv_obj_t* bt_badge_ = nullptr;
+    lv_obj_t* bt_label_ = nullptr;
     lv_obj_t* timer_panel_ = nullptr;
     lv_obj_t* timer_bar_ = nullptr;
     lv_obj_t* timer_label_ = nullptr;
@@ -267,6 +267,8 @@ private:
     int timer_total_sec_ = 0;
     int idle_seconds_ = 0;
     int dim_level_ = 0;
+    bool bt_initialized_ = false;
+    bool bt_enabled_ = false;
     bool silent_mode_ = false;
     bool sos_mode_ = false;
     bool sos_phase_ = false;
@@ -320,23 +322,41 @@ private:
         pmic_->setDoubleOffDisable(false);
         vTaskDelay(pdMS_TO_TICKS(20));
     }
-
-    void InitializeBluetoothHid() {
-        if (nimble_port_init() == ESP_OK) {
-            ble_hs_cfg.sync_cb = BleOnSync;
-            ble_hs_cfg.sm_io_cap = BLE_SM_IO_CAP_NO_IO;
-            ble_hs_cfg.sm_bonding = 1;
-            ble_hs_cfg.sm_mitm = 0;
-            ble_hs_cfg.sm_sc = 1;
-            ble_hs_cfg.sm_our_key_dist = BLE_SM_PAIR_KEY_DIST_ENC | BLE_SM_PAIR_KEY_DIST_ID;
-            ble_hs_cfg.sm_their_key_dist = BLE_SM_PAIR_KEY_DIST_ENC | BLE_SM_PAIR_KEY_DIST_ID;
-            ble_svc_gap_init();
-            ble_svc_gatt_init();
-            ble_svc_dis_init();
-            ble_gatts_count_cfg(s_hid_gatt_svcs);
-            ble_gatts_add_svcs(s_hid_gatt_svcs);
-            ble_svc_gap_device_name_set("Nieswiszczuk");
-            nimble_port_freertos_init(BleHostTask);
+    void SetBluetoothPower(bool enable) {
+        if (enable) {
+            if (!bt_initialized_) {
+                if (nimble_port_init() == ESP_OK) {
+                    ble_hs_cfg.sync_cb = BleOnSync;
+                    ble_hs_cfg.sm_io_cap = BLE_SM_IO_CAP_NO_IO;
+                    ble_hs_cfg.sm_bonding = 1;
+                    ble_hs_cfg.sm_mitm = 0;
+                    ble_hs_cfg.sm_sc = 1;
+                    ble_hs_cfg.sm_our_key_dist = BLE_SM_PAIR_KEY_DIST_ENC | BLE_SM_PAIR_KEY_DIST_ID;
+                    ble_hs_cfg.sm_their_key_dist = BLE_SM_PAIR_KEY_DIST_ENC | BLE_SM_PAIR_KEY_DIST_ID;
+                    ble_svc_gap_init();
+                    ble_svc_gatt_init();
+                    ble_svc_dis_init();
+                    ble_gatts_count_cfg(s_hid_gatt_svcs);
+                    ble_gatts_add_svcs(s_hid_gatt_svcs);
+                    ble_svc_gap_device_name_set("Nieswiszczuk");
+                    nimble_port_freertos_init(BleHostTask);
+                    bt_initialized_ = true;
+                }
+            } else if (!bt_enabled_) {
+                BleStartAdvertise();
+            }
+            bt_enabled_ = true;
+        } else {
+            bt_enabled_ = false;
+            if (s_ble_conn_handle != BLE_HS_CONN_HANDLE_NONE) {
+                ble_gap_terminate(s_ble_conn_handle, BLE_ERR_REM_USER_CONN_TERM);
+                s_ble_conn_handle = BLE_HS_CONN_HANDLE_NONE;
+            }
+            ble_gap_adv_stop();
+            if (display_) {
+                DisplayLockGuard lock(display_);
+                if (bt_badge_) { lv_obj_del(bt_badge_); bt_badge_ = nullptr; bt_label_ = nullptr; }
+            }
         }
     }
 
@@ -413,6 +433,29 @@ private:
             GetBacklight()->SetBrightness(100);
         }
 
+        if (bt_enabled_ && display_) {
+            DisplayLockGuard lock(display_);
+            if (!bt_badge_) {
+                bt_badge_ = lv_obj_create(lv_screen_active());
+                lv_obj_set_size(bt_badge_, 131, 18);
+                lv_obj_align(bt_badge_, LV_ALIGN_TOP_MID, 0, 24);
+                lv_obj_set_style_bg_color(bt_badge_, lv_color_hex(0x0284C7), 0);
+                lv_obj_set_style_bg_opa(bt_badge_, LV_OPA_90, 0);
+                lv_obj_set_style_border_width(bt_badge_, 0, 0);
+                lv_obj_set_style_radius(bt_badge_, 6, 0);
+                lv_obj_set_style_pad_all(bt_badge_, 0, 0);
+                bt_label_ = lv_label_create(bt_badge_);
+                lv_obj_set_style_text_color(bt_label_, lv_color_hex(0xFFFFFF), 0);
+                lv_obj_center(bt_label_);
+            }
+            if (bt_label_) {
+                char bt_txt[48];
+                if (s_ble_conn_handle != BLE_HS_CONN_HANDLE_NONE) snprintf(bt_txt, sizeof(bt_txt), "BT: %s", s_peer_device_name);
+                else snprintf(bt_txt, sizeof(bt_txt), "BT: Nieswiszczuk");
+                lv_label_set_text(bt_label_, bt_txt);
+            }
+        }
+
         int64_t now = esp_timer_get_time();
         if (timer_end_us_ > 0) {
             int64_t rem_us = timer_end_us_ - now;
@@ -424,7 +467,7 @@ private:
                 if (!timer_panel_) {
                     timer_panel_ = lv_obj_create(lv_screen_active());
                     lv_obj_set_size(timer_panel_, 131, 24);
-                    lv_obj_align(timer_panel_, LV_ALIGN_TOP_MID, 0, 26);
+                    lv_obj_align(timer_panel_, LV_ALIGN_TOP_MID, 0, bt_enabled_ ? 44 : 26);
                     lv_obj_set_style_bg_color(timer_panel_, lv_color_hex(0x161622), 0);
                     lv_obj_set_style_bg_opa(timer_panel_, LV_OPA_90, 0);
                     lv_obj_set_style_border_width(timer_panel_, 0, 0);
@@ -471,7 +514,7 @@ private:
             }
         }
 
-        if (flashlight_overlay_ != nullptr || morse_panel_ != nullptr) return;
+        if (flashlight_overlay_ != nullptr || morse_panel_ != nullptr || study_card_ != nullptr) return;
         auto state = Application::GetInstance().GetDeviceState();
         if (state == kDeviceStateIdle && timer_end_us_ == 0) {
             idle_seconds_++;
@@ -482,12 +525,14 @@ private:
             } else if (idle_seconds_ >= 45 && dim_level_ < 2) {
                 dim_level_ = 2;
                 GetBacklight()->SetBrightness(0);
+                esp_wifi_set_ps(WIFI_PS_MAX_MODEM);
             }
         } else {
             idle_seconds_ = 0;
             if (dim_level_ > 0) {
                 dim_level_ = 0;
                 GetBacklight()->SetBrightness(75);
+                esp_wifi_set_ps(WIFI_PS_MIN_MODEM);
             }
         }
     }
@@ -827,6 +872,38 @@ private:
                 }
                 return (mode == "odkoduj" ? "Odkodowana wiadomosc: " : "Zakodowano na ekranie: ") + out;
             });
+        mcp.AddTool("self.device.karta_nauki",
+            "Wyswietla na ekranie czytelna karte nauki ze wzorem chemicznym, definicja lub slowkiem (tryb: pokaz lub zamknij).",
+            PropertyList({
+                Property("tryb", kPropertyTypeString),
+                Property("tresc", kPropertyTypeString)
+            }),
+            [this](const PropertyList& props) -> ReturnValue {
+                std::string mode = props["tryb"].value<std::string>();
+                DisplayLockGuard lock(display_);
+                if (mode == "zamknij" || mode == "off") {
+                    if (study_card_) { lv_obj_del(study_card_); study_card_ = nullptr; }
+                    return "Zamknieto karte nauki.";
+                }
+                std::string txt = props["tresc"].value<std::string>();
+                if (!study_card_) {
+                    study_card_ = lv_obj_create(lv_screen_active());
+                    lv_obj_set_size(study_card_, 126, 145);
+                    lv_obj_center(study_card_);
+                    lv_obj_set_style_bg_color(study_card_, lv_color_hex(0x1E1B4B), 0);
+                    lv_obj_set_style_border_color(study_card_, lv_color_hex(0xA855F7), 0);
+                    lv_obj_set_style_border_width(study_card_, 2, 0);
+                }
+                lv_obj_clean(study_card_);
+                lv_obj_t* lbl = lv_label_create(study_card_);
+                lv_obj_set_width(lbl, 114);
+                lv_label_set_long_mode(lbl, LV_LABEL_LONG_WRAP);
+                lv_obj_set_style_text_color(lbl, lv_color_hex(0xF8FAFC), 0);
+                lv_label_set_text(lbl, txt.c_str());
+                lv_obj_center(lbl);
+                return "Wyswietlono karte nauki na ekranie.";
+            });
+
         mcp.AddTool("self.device.szum_relaks", "Odtwarza kojacy szum do nauki lub zasypiania przez podana liczbe sekund (od 5 do 120).",
             PropertyList({ Property("sekundy", kPropertyTypeInteger) }),
             [this](const PropertyList& props) -> ReturnValue {
@@ -873,17 +950,35 @@ private:
                 return "Poziom baterii wynosi " + std::to_string(lvl) + " procent. " + (chg ? "Urzadzenie jest teraz ladowane." : "Praca na baterii.");
             });
 
-        mcp.AddTool("self.bluetooth.status", "Sprawdza nazwe i adres urzadzenia sparowanego przez Bluetooth.",
+        mcp.AddTool("self.bluetooth.zasilanie",
+            "Wlacza lub wylacza modul Bluetooth w urzadzeniu (stan: wlacz lub wylacz). Wylaczenie oszczedza baterie.",
+            PropertyList({ Property("stan", kPropertyTypeString) }),
+            [this](const PropertyList& props) -> ReturnValue {
+                std::string st = props["stan"].value<std::string>();
+                if (st == "wlacz" || st == "on") {
+                    SetBluetoothPower(true);
+                    return "Wlaczono Bluetooth. Na ekranie widoczny jest status Nieswiszczuk.";
+                }
+                SetBluetoothPower(false);
+                return "Wylaczono Bluetooth dla oszczedzania baterii.";
+            });
+
+        mcp.AddTool("self.bluetooth.status", "Sprawdza czy Bluetooth jest wlaczony oraz nazwe sparowanego telefonu.",
             PropertyList(),
             [this](const PropertyList& props) -> ReturnValue {
-                if (s_ble_conn_handle == BLE_HS_CONN_HANDLE_NONE) return "Brak aktywnego polaczenia Bluetooth.";
-                return std::string("Polaczono przez Bluetooth z urzadzeniem ") + s_peer_device_name + " o adresie " + s_peer_addr_str;
+                if (!bt_enabled_) return "Bluetooth jest teraz wylaczony. Powiedz Wlacz Bluetooth, aby go uruchomic.";
+                if (s_ble_conn_handle == BLE_HS_CONN_HANDLE_NONE) return "Bluetooth jest wlaczony (widoczny jako Nieswiszczuk), ale zaden telefon nie jest jeszcze podlaczony.";
+                return std::string("Bluetooth wlaczony i polaczony z urzadzeniem ") + s_peer_device_name + " (" + s_peer_addr_str + ").";
             });
 
         mcp.AddTool("self.bluetooth.pilot",
             "Pilot Bluetooth do telefonu/tabletu (Nieswiszczuk). akcja: zdjecie, nagrywaj, zakoncz_nagrywanie, pauza, nastepny, poprzedni, glosniej, ciszej, tiktok_nastepny, tiktok_poprzedni, tiktok_polub.",
             PropertyList({ Property("akcja", kPropertyTypeString) }),
             [this](const PropertyList& props) -> ReturnValue {
+                if (!bt_enabled_) {
+                    SetBluetoothPower(true);
+                    return "Wlaczylem Bluetooth Nieswiszczuk. Polacz teraz telefon w ustawieniach Bluetooth.";
+                }
                 if (s_ble_conn_handle == BLE_HS_CONN_HANDLE_NONE) {
                     return "Telefon nie jest polaczony przez Bluetooth. Wybierz Nieswiszczuk w ustawieniach Bluetooth telefonu.";
                 }
@@ -948,10 +1043,11 @@ private:
     void InitializeButtons() {
         boot_button_.OnClick([this]() {
             idle_seconds_ = 0; dim_level_ = 0; sos_mode_ = false;
-            if (flashlight_overlay_ || morse_panel_) {
+            if (flashlight_overlay_ || morse_panel_ || study_card_) {
                 DisplayLockGuard lock(display_);
                 if (flashlight_overlay_) { lv_obj_del(flashlight_overlay_); flashlight_overlay_ = nullptr; }
                 if (morse_panel_) { lv_obj_del(morse_panel_); morse_panel_ = nullptr; }
+                if (study_card_) { lv_obj_del(study_card_); study_card_ = nullptr; }
                 GetBacklight()->SetBrightness(75);
                 return;
             }
@@ -966,7 +1062,7 @@ private:
         user_button_.OnClick([this]() {
             idle_seconds_ = 0; dim_level_ = 0;
             GetBacklight()->SetBrightness(75);
-            if (s_ble_conn_handle != BLE_HS_CONN_HANDLE_NONE) {
+            if (bt_enabled_ && s_ble_conn_handle != BLE_HS_CONN_HANDLE_NONE) {
                 SendBleConsumerKey(0x00E9);
                 PlayShortClickBeep();
                 if (display_) display_->ShowNotification("BT: Zdjecie / Klik!", 1500);
@@ -1011,13 +1107,13 @@ public:
         InitializeI2c();
         InitializePm1();
         InitializeIrTx();
-        InitializeBluetoothHid();
         InitializeSpi();
         InitializeLcdDisplay();
         InitializeButtons();
         LoadAlarmsFromNvs();
         InitializeTools();
         InitializeSystemTimer();
+        esp_wifi_set_ps(WIFI_PS_MIN_MODEM);
         GetBacklight()->SetBrightness(75);
     }
 
