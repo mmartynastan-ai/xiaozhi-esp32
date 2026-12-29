@@ -46,6 +46,7 @@ static uint16_t s_hid_consumer_handle = 0;
 static uint16_t s_hid_kbd_handle = 0;
 static char s_peer_addr_str[32] = "";
 static char s_peer_device_name[48] = "Smartfon / Tablet";
+static bool s_silent_mode_global = false;
 
 static const ble_uuid16_t UUID_HID_SVC       = BLE_UUID16_INIT(0x1812);
 static const ble_uuid16_t UUID_HID_INFO      = BLE_UUID16_INIT(0x2A4A);
@@ -226,6 +227,11 @@ public:
                           mclk, bclk, ws, dout, din, pa_pin, es8311_addr, use_mclk, pa_inverted) {}
 
     virtual void SetOutputVolume(int volume) override {
+        if (s_silent_mode_global) {
+            Es8311AudioCodec::SetOutputVolume(0);
+            output_volume_ = 0;
+            return;
+        }
         if (volume > 100) volume = 100;
         if (volume < 0) volume = 0;
         int scaled_volume = (int)(volume * 0.95f + 0.5f);
@@ -269,7 +275,6 @@ private:
     int dim_level_ = 0;
     bool bt_initialized_ = false;
     bool bt_enabled_ = false;
-    bool silent_mode_ = false;
     bool sos_mode_ = false;
     bool sos_phase_ = false;
     int saved_vol_before_mute_ = 80;
@@ -361,7 +366,7 @@ private:
     }
 
     void PlayShortClickBeep() {
-        if (silent_mode_) return;
+        if (s_silent_mode_global) return;
         AudioCodec* codec = GetAudioCodec();
         if (!codec) return;
         const int sr = AUDIO_OUTPUT_SAMPLE_RATE;
@@ -372,11 +377,15 @@ private:
     }
 
     void ToggleSilentMode() {
-        silent_mode_ = !silent_mode_;
+        s_silent_mode_global = !s_silent_mode_global;
         AudioCodec* codec = GetAudioCodec();
         DisplayLockGuard lock(display_);
-        if (silent_mode_) {
-            if (codec) { saved_vol_before_mute_ = codec->output_volume(); codec->SetOutputVolume(0); }
+        if (s_silent_mode_global) {
+            if (codec) {
+                int cur = codec->output_volume();
+                if (cur > 10) saved_vol_before_mute_ = cur;
+                codec->SetOutputVolume(0);
+            }
             if (!silent_banner_ && display_) {
                 silent_banner_ = lv_obj_create(lv_screen_active());
                 lv_obj_set_size(silent_banner_, 131, 20);
@@ -409,7 +418,7 @@ private:
                     Application::GetInstance().Schedule([this, msg]() {
                         GetBacklight()->SetBrightness(100);
                         if (display_) display_->ShowNotification(msg.c_str(), 8000);
-                        if (!silent_mode_) {
+                        if (!s_silent_mode_global) {
                             AudioCodec* codec = GetAudioCodec();
                             const int sr = AUDIO_OUTPUT_SAMPLE_RATE;
                             std::vector<int16_t> melody(sr / 4);
@@ -449,7 +458,7 @@ private:
                 lv_obj_center(bt_label_);
             }
             if (bt_label_) {
-                char bt_txt[48];
+                char bt_txt[64];
                 if (s_ble_conn_handle != BLE_HS_CONN_HANDLE_NONE) snprintf(bt_txt, sizeof(bt_txt), "BT: %s", s_peer_device_name);
                 else snprintf(bt_txt, sizeof(bt_txt), "BT: Nieswiszczuk");
                 lv_label_set_text(bt_label_, bt_txt);
@@ -499,7 +508,7 @@ private:
                         display_->ShowNotification("00:00 KONIEC CZASU!", 5000);
                     }
                     GetBacklight()->SetBrightness(85);
-                    if (!silent_mode_) {
+                    if (!s_silent_mode_global) {
                         AudioCodec* codec = GetAudioCodec();
                         const int sr = AUDIO_OUTPUT_SAMPLE_RATE;
                         std::vector<int16_t> beep(sr / 5);
@@ -665,6 +674,8 @@ private:
             PropertyList(),
             [this](const PropertyList& props) -> ReturnValue {
                 Application::GetInstance().Schedule([this]() {
+                    bool was_silent = s_silent_mode_global;
+                    s_silent_mode_global = false;
                     AudioCodec* codec = GetAudioCodec();
                     int prev_vol = codec ? codec->output_volume() : 80;
                     if (codec) { codec->SetOutputVolume(100); codec->AudioCodec::SetOutputVolume(100); }
@@ -680,15 +691,16 @@ private:
                     }
                     GetBacklight()->SetBrightness(75);
                     if (codec) codec->SetOutputVolume(prev_vol);
+                    s_silent_mode_global = was_silent;
                 });
                 return "Uruchomiono glosna syrene lokalizacyjna!";
             });
 
-        mcp.AddTool("self.device.tryb_cichy", "Wlacza lub wylacza tryb cichy w szkole (tylko tekst na ekranie, bez glosu).",
+        mcp.AddTool("self.device.tryb_cichy", "Wlacza lub wylacza tryb cichy w szkole (tylko tekst na ekranie, zero dzwieku).",
             PropertyList(),
             [this](const PropertyList& props) -> ReturnValue {
                 ToggleSilentMode();
-                return silent_mode_ ? "Wlaczono tryb cichy. Odpowiadam tylko tekstem na ekranie." : "Wylaczono tryb cichy.";
+                return s_silent_mode_global ? "Wlaczono tryb cichy. Odpowiadam tylko tekstem na ekranie." : "Wylaczono tryb cichy.";
             });
 
         mcp.AddTool("self.device.latarka", "Wlacza lub wylacza latarke / lampke na ekranie. tryb: biala, ciepla, fioletowa, sos, wylacz.",
@@ -853,7 +865,7 @@ private:
                     lv_label_set_text(lbl, out.c_str());
                     lv_obj_center(lbl);
                 }
-                if (!silent_mode_ && mode != "odkoduj") {
+                if (!s_silent_mode_global && mode != "odkoduj") {
                     std::string morse_copy = out;
                     Application::GetInstance().Schedule([this, morse_copy]() {
                         AudioCodec* codec = GetAudioCodec();
@@ -940,6 +952,23 @@ private:
                 PlayShortClickBeep();
                 if (display_) display_->ShowNotification(("Wylosowano: " + std::to_string(val)).c_str(), 3000);
                 return "Wylosowana liczba to: " + std::to_string(val);
+            });
+
+        mcp.AddTool("self.device.status",
+            "Podaje pelny status urzadzenia: poziom baterii, stan Bluetooth, aktywne budziki, minutnik i tryb cichy.",
+            PropertyList(),
+            [this](const PropertyList& props) -> ReturnValue {
+                int lvl = 0; bool chg = false, dis = false;
+                GetBatteryLevel(lvl, chg, dis);
+                int active_alarms = 0;
+                for (int i = 0; i < 4; i++) if (alarms_[i].active) active_alarms++;
+                std::string s = "Bateria " + std::to_string(lvl) + " procent";
+                s += chg ? " (ladowanie). " : ". ";
+                s += bt_enabled_ ? (s_ble_conn_handle != BLE_HS_CONN_HANDLE_NONE ? ("Bluetooth polaczony z " + std::string(s_peer_device_name) + ". ") : "Bluetooth wlaczony (czeka na polaczenie). ") : "Bluetooth wylaczony. ";
+                s += "Aktywne budziki: " + std::to_string(active_alarms) + ". ";
+                s += (timer_end_us_ > 0) ? "Minutnik odlicza. " : "Brak minutnika. ";
+                if (s_silent_mode_global) s += "Wlaczony tryb cichy.";
+                return s;
             });
 
         mcp.AddTool("self.device.bateria", "Sprawdza aktualny poziom naladowania baterii urzadzenia.",
@@ -1069,7 +1098,7 @@ private:
                 return;
             }
             AudioCodec* codec = GetAudioCodec();
-            if (codec && !silent_mode_) {
+            if (codec && !s_silent_mode_global) {
                 codec->SetOutputVolume(85);
                 codec->AudioCodec::SetOutputVolume(85);
                 PlayShortClickBeep();
