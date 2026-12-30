@@ -227,14 +227,22 @@ static void SendBleMouseReport(uint8_t buttons, int8_t dx, int8_t dy, int8_t whe
 }
 
 static void SendBleMouseScroll(bool down_to_next) {
-    int8_t wheel_step = down_to_next ? -5 : 5;
+    SendBleMouseReport(0, 0, 120, 0);
+    vTaskDelay(pdMS_TO_TICKS(15));
+    SendBleMouseReport(0, 0, 120, 0);
+    vTaskDelay(pdMS_TO_TICKS(15));
+    SendBleMouseReport(0, 0, -55, 0);
+    vTaskDelay(pdMS_TO_TICKS(25));
+
+    int8_t wheel_step = down_to_next ? -6 : 6;
     for (int i = 0; i < 3; i++) {
         SendBleMouseReport(0, 0, 0, wheel_step);
         vTaskDelay(pdMS_TO_TICKS(20));
     }
-    int8_t dy = down_to_next ? -22 : 22;
+
+    int8_t dy = down_to_next ? -18 : 18;
     SendBleMouseReport(1, 0, 0, 0);
-    vTaskDelay(pdMS_TO_TICKS(25));
+    vTaskDelay(pdMS_TO_TICKS(30));
     for (int i = 0; i < 6; i++) {
         SendBleMouseReport(1, 0, dy, 0);
         vTaskDelay(pdMS_TO_TICKS(18));
