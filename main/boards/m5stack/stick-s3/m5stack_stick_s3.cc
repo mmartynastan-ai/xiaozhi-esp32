@@ -650,6 +650,11 @@ private:
         }
     }
     void InitializeIrTx() {
+        gpio_reset_pin(IR_RX_GPIO);
+        gpio_set_direction(IR_RX_GPIO, GPIO_MODE_INPUT);
+        gpio_pullup_en(IR_RX_GPIO);
+        gpio_pulldown_dis(IR_RX_GPIO);
+
         rmt_tx_channel_config_t tx_cfg = {
             .gpio_num = IR_TX_GPIO,
             .clk_src = RMT_CLK_SRC_DEFAULT,
@@ -675,10 +680,10 @@ private:
         return true;
     }
 
-    bool SendNecIr(uint16_t addr, uint16_t cmd) {
+    bool SendSamsungIr(uint16_t addr, uint16_t cmd) {
         std::vector<rmt_symbol_word_t> syms;
         syms.reserve(34);
-        syms.push_back({.duration0 = 9000, .level0 = 1, .duration1 = 4500, .level1 = 0});
+        syms.push_back({.duration0 = 4500, .level0 = 1, .duration1 = 4500, .level1 = 0});
         uint32_t frame = ((uint32_t)addr) | ((uint32_t)cmd << 16);
         for (int i = 0; i < 32; i++) {
             uint16_t low_dur = (frame & (1UL << i)) ? 1690 : 560;
@@ -689,6 +694,11 @@ private:
     }
 
     bool LearnAndSaveIr(const std::string& button_name) {
+        gpio_reset_pin(IR_RX_GPIO);
+        gpio_set_direction(IR_RX_GPIO, GPIO_MODE_INPUT);
+        gpio_pullup_en(IR_RX_GPIO);
+        gpio_pulldown_dis(IR_RX_GPIO);
+
         rmt_rx_channel_config_t rx_cfg = {
             .gpio_num = IR_RX_GPIO, .clk_src = RMT_CLK_SRC_DEFAULT, .resolution_hz = 1000000,
             .mem_block_symbols = 256, .flags = { .invert_in = false, .with_dma = false },
@@ -707,7 +717,7 @@ private:
         rmt_enable(rx_chan);
 
         std::vector<rmt_symbol_word_t> rx_buf(256);
-        rmt_receive_config_t recv_cfg = { .signal_range_min_ns = 1250, .signal_range_max_ns = 12000000 };
+        rmt_receive_config_t recv_cfg = { .signal_range_min_ns = 3000, .signal_range_max_ns = 25000000 };
         rmt_receive(rx_chan, rx_buf.data(), rx_buf.size() * sizeof(rmt_symbol_word_t), &recv_cfg);
 
         rmt_rx_done_event_data_t rx_data;
@@ -749,16 +759,17 @@ private:
                 return ok ? ("Zapisano kod podczerwieni dla przycisku: " + name) : "Nie odebrano sygnalu z pilota w 8 sekund.";
             });
 
-        mcp.AddTool("self.ir.wyslij", "Wyslij sygnal podczerwieni IR do TV lub klimatyzacji po nazwie przycisku.",
+        mcp.AddTool("self.ir.wyslij", "Wyslij sygnal podczerwieni IR do TV Samsung lub zapisany przycisk (tv_power, tv_vol_up, tv_vol_down, tv_ch_up, tv_ch_down, tv_mute lub nazwa nauczonego przycisku).",
             PropertyList({ Property("przycisk", kPropertyTypeString) }),
             [this](const PropertyList& props) -> ReturnValue {
                 std::string name = props["przycisk"].value<std::string>();
                 if (SendSavedIr(name)) return "Wyslano zapisany sygnal IR: " + name;
-                if (name == "tv_power")   { SendNecIr(0xFB04, 0xF708); return "Wyslano wlacz/wylacz TV."; }
-                if (name == "tv_vol_up")  { SendNecIr(0xFB04, 0xFD02); return "Podglosniono TV."; }
-                if (name == "tv_vol_down"){ SendNecIr(0xFB04, 0xFC03); return "Sciszono TV."; }
-                if (name == "tv_ch_up")   { SendNecIr(0xFB04, 0xFF00); return "Przelaczono kanal w gore."; }
-                if (name == "tv_ch_down") { SendNecIr(0xFB04, 0xFE01); return "Przelaczono kanal w dol."; }
+                if (name == "tv_power")   { SendSamsungIr(0x0707, 0xFD02); return "Wyslano wlacz/wylacz TV Samsung."; }
+                if (name == "tv_vol_up")  { SendSamsungIr(0x0707, 0xF807); return "Podglosniono TV Samsung."; }
+                if (name == "tv_vol_down"){ SendSamsungIr(0x0707, 0xF40B); return "Sciszono TV Samsung."; }
+                if (name == "tv_ch_up")   { SendSamsungIr(0x0707, 0xED12); return "Przelaczono kanal w gore TV Samsung."; }
+                if (name == "tv_ch_down") { SendSamsungIr(0x0707, 0xEF10); return "Przelaczono kanal w dol TV Samsung."; }
+                if (name == "tv_mute")    { SendSamsungIr(0x0707, 0xF00F); return "Wyciszono TV Samsung."; }
                 return "Przycisk " + name + " nie jest jeszcze nauczony.";
             });
 
@@ -1182,9 +1193,9 @@ private:
                     return "Wyslano sygnal aparatu / glosniej do " + std::string(s_peer_device_name) + ".";
                 }
                 if (act == "ciszej")                        { SendBleConsumerKey(0x00EA); return "Sciszono telefon."; }
-                if (act == "tiktok_nastepny")               { SendBleMouseScroll(true); return "Przewinieto rolka myszy na kolejny filmik."; }
-                if (act == "tiktok_poprzedni")              { SendBleMouseScroll(false); return "Przewinieto rolka myszy na poprzedni filmik."; }
-                if (act == "tiktok_polub")                  { SendBleMouseDoubleClick(); return "Polubiono filmik podwojnym klikiem myszy."; }
+                if (act == "tiktok_nastepny")               { SendBleMouseScroll(true); return "Przewinieto na kolejny filmik."; }
+                if (act == "tiktok_poprzedni")              { SendBleMouseScroll(false); return "Przewinieto na poprzedni filmik."; }
+                if (act == "tiktok_polub")                  { SendBleMouseDoubleClick(); return "Polubiono filmik."; }
                 if (act == "wpisz_tekst" || act == "tiktok_szukaj") { SendBleTypeText(query); return "Wpisano tekst: " + query; }
                 if (act == "wstecz")                        { SendBleConsumerKey(0x0224); return "Cofnieto ekran w telefonie."; }
                 return "Nieznana akcja pilota Bluetooth: " + act;
