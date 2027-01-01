@@ -11,7 +11,6 @@
 #include "mcp_server.h"
 #include <driver/i2c_master.h>
 #include <driver/rmt_tx.h>
-#include <driver/rmt_rx.h>
 #include <esp_lcd_panel_vendor.h>
 #include <esp_lcd_panel_io.h>
 #include <esp_lcd_panel_ops.h>
@@ -19,11 +18,9 @@
 #include <esp_log.h>
 #include <esp_timer.h>
 #include <esp_wifi.h>
-#include <esp_random.h>
 #include <esp_http_client.h>
 #include <esp_crt_bundle.h>
 #include <nvs.h>
-#include <wifi_manager.h>
 #include <lvgl.h>
 #include "nimble/nimble_port.h"
 #include "nimble/nimble_port_freertos.h"
@@ -34,7 +31,6 @@
 #include "services/dis/ble_svc_dis.h"
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
-#include <freertos/queue.h>
 #include <vector>
 #include <utility>
 #include <cstring>
@@ -94,19 +90,15 @@ static int HidChrAccessCb(uint16_t conn_handle, uint16_t attr_handle, struct ble
     if (id == 6) { static const uint8_t ref[] = {3, 1}; return os_mbuf_append(ctxt->om, ref, 2) == 0 ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES; }
     return 0;
 }
+
 static const struct ble_gatt_dsc_def s_dsc_consumer[] = {
-    { .uuid = &UUID_REPORT_REF.u, .att_flags = BLE_ATT_F_READ, .access_cb = HidChrAccessCb, .arg = (void*)4 },
-    { 0 }
+    { .uuid = &UUID_REPORT_REF.u, .att_flags = BLE_ATT_F_READ, .access_cb = HidChrAccessCb, .arg = (void*)4 }, { 0 }
 };
-
 static const struct ble_gatt_dsc_def s_dsc_kbd[] = {
-    { .uuid = &UUID_REPORT_REF.u, .att_flags = BLE_ATT_F_READ, .access_cb = HidChrAccessCb, .arg = (void*)5 },
-    { 0 }
+    { .uuid = &UUID_REPORT_REF.u, .att_flags = BLE_ATT_F_READ, .access_cb = HidChrAccessCb, .arg = (void*)5 }, { 0 }
 };
-
 static const struct ble_gatt_dsc_def s_dsc_mouse[] = {
-    { .uuid = &UUID_REPORT_REF.u, .att_flags = BLE_ATT_F_READ, .access_cb = HidChrAccessCb, .arg = (void*)6 },
-    { 0 }
+    { .uuid = &UUID_REPORT_REF.u, .att_flags = BLE_ATT_F_READ, .access_cb = HidChrAccessCb, .arg = (void*)6 }, { 0 }
 };
 
 static const struct ble_gatt_chr_def s_hid_chrs[] = {
@@ -120,10 +112,8 @@ static const struct ble_gatt_chr_def s_hid_chrs[] = {
 };
 
 static const struct ble_gatt_svc_def s_hid_gatt_svcs[] = {
-    { .type = BLE_GATT_SVC_TYPE_PRIMARY, .uuid = &UUID_HID_SVC.u, .characteristics = s_hid_chrs },
-    { 0 }
+    { .type = BLE_GATT_SVC_TYPE_PRIMARY, .uuid = &UUID_HID_SVC.u, .characteristics = s_hid_chrs }, { 0 }
 };
-
 static int PeerNameReadCb(uint16_t conn_handle, const struct ble_gatt_error* error, struct ble_gatt_attr* attr, void* arg) {
     if (error->status == 0 && attr && attr->om) {
         int len = OS_MBUF_PKTLEN(attr->om);
@@ -160,6 +150,7 @@ static void BleStartAdvertise() {
     adv_params.disc_mode = BLE_GAP_DISC_MODE_GEN;
     ble_gap_adv_start(BLE_OWN_ADDR_PUBLIC, nullptr, BLE_HS_FOREVER, &adv_params, BleGapEventCb, nullptr);
 }
+
 static int BleGapEventCb(struct ble_gap_event* event, void* arg) {
     if (event->type == BLE_GAP_EVENT_CONNECT) {
         if (event->connect.status == 0) {
@@ -236,20 +227,12 @@ static void SendBleMouseScroll(bool down_to_next) {
     vTaskDelay(pdMS_TO_TICKS(15));
     SendBleMouseReport(0, 0, -55, 0);
     vTaskDelay(pdMS_TO_TICKS(25));
-
     int8_t wheel_step = down_to_next ? -6 : 6;
-    for (int i = 0; i < 3; i++) {
-        SendBleMouseReport(0, 0, 0, wheel_step);
-        vTaskDelay(pdMS_TO_TICKS(20));
-    }
-
+    for (int i = 0; i < 3; i++) { SendBleMouseReport(0, 0, 0, wheel_step); vTaskDelay(pdMS_TO_TICKS(20)); }
     int8_t dy = down_to_next ? -18 : 18;
     SendBleMouseReport(1, 0, 0, 0);
     vTaskDelay(pdMS_TO_TICKS(30));
-    for (int i = 0; i < 6; i++) {
-        SendBleMouseReport(1, 0, dy, 0);
-        vTaskDelay(pdMS_TO_TICKS(18));
-    }
+    for (int i = 0; i < 6; i++) { SendBleMouseReport(1, 0, dy, 0); vTaskDelay(pdMS_TO_TICKS(18)); }
     SendBleMouseReport(0, 0, 0, 0);
 }
 
@@ -412,7 +395,6 @@ private:
         auto* params = new std::pair<M5StackStickS3Board*, std::string>(this, url);
         xTaskCreatePinnedToCore(AudioStreamTask, "audio_stream", 6144, params, 4, nullptr, 1);
     }
-
     void SaveAlarmsToNvs() {
         nvs_handle_t nvs;
         if (nvs_open("alarms_cfg", NVS_READWRITE, &nvs) == ESP_OK) {
@@ -432,16 +414,13 @@ private:
     }
 
     void InitializeI2c() {
-        i2c_master_bus_config_t i2c_bus_cfg = {
-            .i2c_port = I2C_NUM_0,
-            .sda_io_num = AUDIO_CODEC_I2C_SDA_PIN,
-            .scl_io_num = AUDIO_CODEC_I2C_SCL_PIN,
-            .clk_source = I2C_CLK_SRC_DEFAULT,
-            .glitch_ignore_cnt = 7,
-            .intr_priority = 0,
-            .trans_queue_depth = 0,
-            .flags = { .enable_internal_pullup = 1 },
-        };
+        i2c_master_bus_config_t i2c_bus_cfg = {};
+        i2c_bus_cfg.i2c_port = I2C_NUM_0;
+        i2c_bus_cfg.sda_io_num = AUDIO_CODEC_I2C_SDA_PIN;
+        i2c_bus_cfg.scl_io_num = AUDIO_CODEC_I2C_SCL_PIN;
+        i2c_bus_cfg.clk_source = I2C_CLK_SRC_DEFAULT;
+        i2c_bus_cfg.glitch_ignore_cnt = 7;
+        i2c_bus_cfg.flags.enable_internal_pullup = 1;
         ESP_ERROR_CHECK(i2c_new_master_bus(&i2c_bus_cfg, &i2c_bus_));
     }
 
@@ -625,14 +604,12 @@ private:
                         lv_obj_set_style_border_width(timer_panel_, 0, 0);
                         lv_obj_set_style_radius(timer_panel_, 6, 0);
                         lv_obj_set_style_pad_all(timer_panel_, 2, 0);
-
                         timer_bar_ = lv_bar_create(timer_panel_);
                         lv_obj_set_size(timer_bar_, 78, 10);
                         lv_obj_align(timer_bar_, LV_ALIGN_LEFT_MID, 4, 0);
                         lv_bar_set_range(timer_bar_, 0, timer_total_sec_ > 0 ? timer_total_sec_ : 1);
                         lv_obj_set_style_bg_color(timer_bar_, lv_color_hex(0x333344), LV_PART_MAIN);
                         lv_obj_set_style_bg_color(timer_bar_, lv_color_hex(0xFFB347), LV_PART_INDICATOR);
-
                         timer_label_ = lv_label_create(timer_panel_);
                         lv_obj_align(timer_label_, LV_ALIGN_RIGHT_MID, -4, 0);
                         lv_obj_set_style_text_color(timer_label_, lv_color_hex(0xFFFFFF), 0);
@@ -691,31 +668,26 @@ private:
     }
 
     void InitializeSystemTimer() {
-        esp_timer_create_args_t timer_args = {
-            .callback = [](void* arg) { static_cast<M5StackStickS3Board*>(arg)->UpdateTimerUiAndPowerSave(); },
-            .arg = this,
-            .dispatch_method = ESP_TIMER_TASK,
-            .name = "sys_tick"
-        };
+        esp_timer_create_args_t timer_args = {};
+        timer_args.callback = [](void* arg) { static_cast<M5StackStickS3Board*>(arg)->UpdateTimerUiAndPowerSave(); };
+        timer_args.arg = this;
+        timer_args.dispatch_method = ESP_TIMER_TASK;
+        timer_args.name = "sys_tick";
         if (esp_timer_create(&timer_args, &power_save_timer_) == ESP_OK) {
             esp_timer_start_periodic(power_save_timer_, 1000000);
         }
     }
     void InitializeIr() {
-        rmt_tx_channel_config_t tx_cfg = {
-            .gpio_num = GPIO_NUM_46,
-            .clk_source = RMT_CLK_SRC_DEFAULT,
-            .resolution_hz = 1000000,
-            .mem_block_symbols = 64,
-            .trans_queue_depth = 4,
-            .flags = { .invert_out = false, .with_dma = false }
-        };
+        rmt_tx_channel_config_t tx_cfg = {};
+        tx_cfg.gpio_num = GPIO_NUM_46;
+        tx_cfg.clk_source = RMT_CLK_SRC_DEFAULT;
+        tx_cfg.resolution_hz = 1000000;
+        tx_cfg.mem_block_symbols = 64;
+        tx_cfg.trans_queue_depth = 4;
         if (rmt_new_tx_channel(&tx_cfg, &ir_tx_chan_) == ESP_OK) {
-            rmt_carrier_config_t carrier = {
-                .frequency_hz = 38000,
-                .duty_cycle = 0.33,
-                .flags = { .polarity_active_low = false }
-            };
+            rmt_carrier_config_t carrier = {};
+            carrier.frequency_hz = 38000;
+            carrier.duty_cycle = 0.33;
             rmt_apply_carrier(ir_tx_chan_, &carrier);
             rmt_copy_encoder_config_t enc_cfg = {};
             rmt_new_copy_encoder(&enc_cfg, &ir_copy_encoder_);
@@ -742,7 +714,7 @@ private:
         stop.level0 = 1; stop.duration0 = 560;
         stop.level1 = 0; stop.duration1 = 5000;
         syms.push_back(stop);
-        rmt_transmit_config_t tx_conf = { .loop_count = 0 };
+        rmt_transmit_config_t tx_conf = {};
         rmt_transmit(ir_tx_chan_, ir_copy_encoder_, syms.data(), syms.size() * sizeof(rmt_symbol_word_t), &tx_conf);
         rmt_tx_wait_all_done(ir_tx_chan_, 200);
     }
@@ -759,16 +731,15 @@ private:
         std::vector<rmt_symbol_word_t> syms(sz / sizeof(rmt_symbol_word_t));
         nvs_get_blob(nvs, name.c_str(), syms.data(), &sz);
         nvs_close(nvs);
-        rmt_transmit_config_t tx_conf = { .loop_count = 0 };
+        rmt_transmit_config_t tx_conf = {};
         rmt_transmit(ir_tx_chan_, ir_copy_encoder_, syms.data(), sz, &tx_conf);
         rmt_tx_wait_all_done(ir_tx_chan_, 200);
         return true;
     }
-
     void InitializeSpi() {
         spi_bus_config_t buscfg = {};
         buscfg.mosi_io_num = DISPLAY_MOSI_PIN;
-        buscfg.miso_io_num = DISPLAY_MISO_PIN;
+        buscfg.miso_io_num = GPIO_NUM_NC;
         buscfg.sclk_io_num = DISPLAY_CLK_PIN;
         buscfg.quadwp_io_num = GPIO_NUM_NC;
         buscfg.quadhd_io_num = GPIO_NUM_NC;
@@ -809,14 +780,15 @@ private:
 
         mcp.AddTool("self.device.bateria", "Sprawdz stan baterii, napiecie, ladowanie i szacowany czas pracy.",
             PropertyList(), [this](const PropertyList& props) -> ReturnValue {
-                int mv = pmic_ ? pmic_->readVbat() : 0;
-                bool chg = pmic_ ? pmic_->isCharging() : false;
-                int pct = (mv - 3300) * 100 / 880;
+                uint16_t mv = 0;
+                if (pmic_) pmic_->readVbat(&mv);
+                bool chg = (mv > 4180);
+                int pct = ((int)mv - 3300) * 100 / 880;
                 if (pct > 100) pct = 100;
                 if (pct < 0) pct = 0;
                 int mins_left = (pct * 480) / 100;
                 char buf[160];
-                snprintf(buf, sizeof(buf), "Bateria: %d procent (%d miliwoltow), ladowanie: %s, szacowany czas pracy: okolo %d godzin i %d minut.",
+                snprintf(buf, sizeof(buf), "Bateria: %d procent (%u miliwoltow), ladowanie: %s, szacowany czas pracy: okolo %d godzin i %d minut.",
                     pct, mv, chg ? "tak" : "nie", mins_left / 60, mins_left % 60);
                 return std::string(buf);
             });
@@ -910,7 +882,6 @@ private:
                     return "Stoper wyzerowany.";
                 }
             });
-
         mcp.AddTool("self.device.oddech", "Uruchom cwiczenie oddechowe 4-4-4 na uspokojenie przed sprawdzianem lub wystepem.",
             PropertyList(), [this](const PropertyList& props) -> ReturnValue {
                 Application::GetInstance().Schedule([this]() {
@@ -1229,6 +1200,7 @@ private:
         });
     }
 
+
 public:
     M5StackStickS3Board() :
         boot_button_(BOOT_BUTTON_GPIO),
@@ -1251,9 +1223,9 @@ public:
 
     virtual AudioCodec* GetAudioCodec() override {
         static Sticks3AudioCodec audio_codec(
-            i2c_bus_, AUDIO_CODEC_I2C_PORT, AUDIO_INPUT_SAMPLE_RATE, AUDIO_OUTPUT_SAMPLE_RATE,
+            i2c_bus_, I2C_NUM_0, AUDIO_INPUT_SAMPLE_RATE, AUDIO_OUTPUT_SAMPLE_RATE,
             AUDIO_I2S_GPIO_MCLK, AUDIO_I2S_GPIO_BCLK, AUDIO_I2S_GPIO_WS, AUDIO_I2S_GPIO_DOUT, AUDIO_I2S_GPIO_DIN,
-            AUDIO_CODEC_PA_PIN, AUDIO_CODEC_ES8311_ADDR, true, false);
+            AUDIO_CODEC_GPIO_PA, AUDIO_CODEC_ES8311_ADDR, true, false);
         return &audio_codec;
     }
 
@@ -1262,5 +1234,6 @@ public:
         return &backlight;
     }
 };
+
 
 DECLARE_BOARD(M5StackStickS3Board);
