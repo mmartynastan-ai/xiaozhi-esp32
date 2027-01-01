@@ -20,6 +20,8 @@
 #include <esp_timer.h>
 #include <esp_wifi.h>
 #include <esp_random.h>
+#include <esp_http_client.h>
+#include <esp_crt_bundle.h>
 #include <nvs.h>
 #include <wifi_manager.h>
 #include <lvgl.h>
@@ -34,6 +36,7 @@
 #include <freertos/task.h>
 #include <freertos/queue.h>
 #include <vector>
+#include <utility>
 #include <cstring>
 #include <cstdio>
 #include <cstdlib>
@@ -359,7 +362,56 @@ private:
     bool bt_enabled_ = false;
     bool sos_mode_ = false;
     bool sos_phase_ = false;
+    volatile bool stream_stop_flag_ = false;
+    bool is_streaming_audio_ = false;
     int saved_vol_before_mute_ = 75;
+
+    static void AudioStreamTask(void* arg) {
+        auto* params = static_cast<std::pair<M5StackStickS3Board*, std::string>*>(arg);
+        M5StackStickS3Board* self = params->first;
+        std::string url = params->second;
+        delete params;
+
+        self->is_streaming_audio_ = true;
+        self->stream_stop_flag_ = false;
+        AudioCodec* codec = self->GetAudioCodec();
+        if (codec) codec->EnableOutput(true);
+
+        esp_http_client_config_t cfg = {};
+        cfg.url = url.c_str();
+        cfg.timeout_ms = 10000;
+        cfg.crt_bundle_attach = esp_crt_bundle_attach;
+        cfg.buffer_size = 4096;
+
+        esp_http_client_handle_t client = esp_http_client_init(&cfg);
+        if (client && esp_http_client_open(client, 0) == ESP_OK) {
+            esp_http_client_fetch_headers(client);
+            uint8_t header[44];
+            esp_http_client_read(client, (char*)header, 44);
+            std::vector<int16_t> pcm_buf(1024);
+            while (!self->stream_stop_flag_) {
+                int r = esp_http_client_read(client, (char*)pcm_buf.data(), pcm_buf.size() * sizeof(int16_t));
+                if (r <= 0) break;
+                size_t samples = r / sizeof(int16_t);
+                if (samples > 0 && codec) {
+                    std::vector<int16_t> chunk(pcm_buf.begin(), pcm_buf.begin() + samples);
+                    codec->OutputData(chunk);
+                }
+            }
+            esp_http_client_close(client);
+        }
+        if (client) esp_http_client_cleanup(client);
+        self->is_streaming_audio_ = false;
+        vTaskDelete(nullptr);
+    }
+
+    void StartAudioStream(const std::string& url, const std::string& title) {
+        stream_stop_flag_ = true;
+        vTaskDelay(pdMS_TO_TICKS(120));
+        if (display_) display_->ShowNotification(("GRA: " + title).c_str(), 4000);
+        auto* params = new std::pair<M5StackStickS3Board*, std::string>(this, url);
+        xTaskCreatePinnedToCore(AudioStreamTask, "audio_stream", 6144, params, 4, nullptr, 1);
+    }
 
     void SaveAlarmsToNvs() {
         nvs_handle_t nvs;
@@ -615,7 +667,7 @@ private:
             });
         }
 
-        if (flashlight_overlay_ != nullptr || morse_panel_ != nullptr || study_card_ != nullptr) return;
+        if (flashlight_overlay_ != nullptr || morse_panel_ != nullptr || study_card_ != nullptr || is_streaming_audio_) return;
         auto state = Application::GetInstance().GetDeviceState();
         if (state == kDeviceStateIdle && timer_end_us_ == 0) {
             idle_seconds_++;
@@ -649,562 +701,74 @@ private:
             esp_timer_start_periodic(power_save_timer_, 1000000);
         }
     }
-    void InitializeIrTx() {
-        gpio_reset_pin(IR_RX_GPIO);
-        gpio_set_direction(IR_RX_GPIO, GPIO_MODE_INPUT);
-        gpio_pullup_en(IR_RX_GPIO);
-        gpio_pulldown_dis(IR_RX_GPIO);
-
+    void InitializeIr() {
         rmt_tx_channel_config_t tx_cfg = {
-            .gpio_num = IR_TX_GPIO,
-            .clk_src = RMT_CLK_SRC_DEFAULT,
+            .gpio_num = GPIO_NUM_46,
+            .clk_source = RMT_CLK_SRC_DEFAULT,
             .resolution_hz = 1000000,
-            .mem_block_symbols = 128,
+            .mem_block_symbols = 64,
             .trans_queue_depth = 4,
-            .flags = { .invert_out = false, .with_dma = false },
+            .flags = { .invert_out = false, .with_dma = false }
         };
         if (rmt_new_tx_channel(&tx_cfg, &ir_tx_chan_) == ESP_OK) {
-            rmt_carrier_config_t carrier_cfg = { .frequency_hz = 38000, .duty_cycle = 0.33f, .flags = { .polarity_active_low = false } };
-            rmt_apply_carrier(ir_tx_chan_, &carrier_cfg);
-            rmt_copy_encoder_config_t copy_cfg = {};
-            rmt_new_copy_encoder(&copy_cfg, &ir_copy_encoder_);
+            rmt_carrier_config_t carrier = {
+                .frequency_hz = 38000,
+                .duty_cycle = 0.33,
+                .flags = { .polarity_active_low = false }
+            };
+            rmt_apply_carrier(ir_tx_chan_, &carrier);
+            rmt_copy_encoder_config_t enc_cfg = {};
+            rmt_new_copy_encoder(&enc_cfg, &ir_copy_encoder_);
             rmt_enable(ir_tx_chan_);
         }
     }
 
-    bool SendRawIr(const std::vector<rmt_symbol_word_t>& symbols) {
-        if (!ir_tx_chan_ || !ir_copy_encoder_ || symbols.empty()) return false;
-        rmt_transmit_config_t tx_config = { .loop_count = 0 };
-        if (rmt_transmit(ir_tx_chan_, ir_copy_encoder_, symbols.data(), symbols.size() * sizeof(rmt_symbol_word_t), &tx_config) != ESP_OK) return false;
-        rmt_tx_wait_all_done(ir_tx_chan_, pdMS_TO_TICKS(500));
+    void SendSamsungIr(uint16_t addr, uint16_t cmd) {
+        if (!ir_tx_chan_ || !ir_copy_encoder_) return;
+        uint32_t data = ((uint32_t)addr) | ((uint32_t)cmd << 16);
+        std::vector<rmt_symbol_word_t> syms;
+        syms.reserve(34);
+        rmt_symbol_word_t hdr = {};
+        hdr.level0 = 1; hdr.duration0 = 4500;
+        hdr.level1 = 0; hdr.duration1 = 4500;
+        syms.push_back(hdr);
+        for (int i = 0; i < 32; i++) {
+            rmt_symbol_word_t bit = {};
+            bit.level0 = 1; bit.duration0 = 560;
+            bit.level1 = 0; bit.duration1 = ((data >> i) & 1) ? 1690 : 560;
+            syms.push_back(bit);
+        }
+        rmt_symbol_word_t stop = {};
+        stop.level0 = 1; stop.duration0 = 560;
+        stop.level1 = 0; stop.duration1 = 5000;
+        syms.push_back(stop);
+        rmt_transmit_config_t tx_conf = { .loop_count = 0 };
+        rmt_transmit(ir_tx_chan_, ir_copy_encoder_, syms.data(), syms.size() * sizeof(rmt_symbol_word_t), &tx_conf);
+        rmt_tx_wait_all_done(ir_tx_chan_, 200);
+    }
+
+    bool SendSavedIr(const std::string& name) {
+        if (!ir_tx_chan_ || !ir_copy_encoder_) return false;
+        nvs_handle_t nvs;
+        if (nvs_open("ir_codes", NVS_READONLY, &nvs) != ESP_OK) return false;
+        size_t sz = 0;
+        if (nvs_get_blob(nvs, name.c_str(), nullptr, &sz) != ESP_OK || sz == 0) {
+            nvs_close(nvs);
+            return false;
+        }
+        std::vector<rmt_symbol_word_t> syms(sz / sizeof(rmt_symbol_word_t));
+        nvs_get_blob(nvs, name.c_str(), syms.data(), &sz);
+        nvs_close(nvs);
+        rmt_transmit_config_t tx_conf = { .loop_count = 0 };
+        rmt_transmit(ir_tx_chan_, ir_copy_encoder_, syms.data(), sz, &tx_conf);
+        rmt_tx_wait_all_done(ir_tx_chan_, 200);
         return true;
     }
 
-    bool SendSamsungIr(uint16_t addr, uint16_t cmd) {
-        std::vector<rmt_symbol_word_t> syms;
-        syms.reserve(34);
-        syms.push_back({.duration0 = 4500, .level0 = 1, .duration1 = 4500, .level1 = 0});
-        uint32_t frame = ((uint32_t)addr) | ((uint32_t)cmd << 16);
-        for (int i = 0; i < 32; i++) {
-            uint16_t low_dur = (frame & (1UL << i)) ? 1690 : 560;
-            syms.push_back({.duration0 = 560, .level0 = 1, .duration1 = low_dur, .level1 = 0});
-        }
-        syms.push_back({.duration0 = 560, .level0 = 1, .duration1 = 0, .level1 = 0});
-        return SendRawIr(syms);
-    }
-
-    bool LearnAndSaveIr(const std::string& button_name) {
-        gpio_reset_pin(IR_RX_GPIO);
-        gpio_set_direction(IR_RX_GPIO, GPIO_MODE_INPUT);
-        gpio_pullup_en(IR_RX_GPIO);
-        gpio_pulldown_dis(IR_RX_GPIO);
-
-        rmt_rx_channel_config_t rx_cfg = {
-            .gpio_num = IR_RX_GPIO, .clk_src = RMT_CLK_SRC_DEFAULT, .resolution_hz = 1000000,
-            .mem_block_symbols = 256, .flags = { .invert_in = false, .with_dma = false },
-        };
-        rmt_channel_handle_t rx_chan = nullptr;
-        if (rmt_new_rx_channel(&rx_cfg, &rx_chan) != ESP_OK) return false;
-
-        QueueHandle_t rx_queue = xQueueCreate(1, sizeof(rmt_rx_done_event_data_t));
-        auto rx_cb = [](rmt_channel_handle_t ch, const rmt_rx_done_event_data_t* edata, void* user_ctx) -> bool {
-            BaseType_t wake = pdFALSE;
-            xQueueSendFromISR((QueueHandle_t)user_ctx, edata, &wake);
-            return wake == pdTRUE;
-        };
-        rmt_rx_event_callbacks_t cbs = { .on_recv_done = rx_cb };
-        rmt_rx_register_event_callbacks(rx_chan, &cbs, rx_queue);
-        rmt_enable(rx_chan);
-
-        std::vector<rmt_symbol_word_t> rx_buf(256);
-        rmt_receive_config_t recv_cfg = { .signal_range_min_ns = 3000, .signal_range_max_ns = 25000000 };
-        rmt_receive(rx_chan, rx_buf.data(), rx_buf.size() * sizeof(rmt_symbol_word_t), &recv_cfg);
-
-        rmt_rx_done_event_data_t rx_data;
-        bool received = (xQueueReceive(rx_queue, &rx_data, pdMS_TO_TICKS(8000)) == pdTRUE);
-        rmt_disable(rx_chan); rmt_del_channel(rx_chan); vQueueDelete(rx_queue);
-
-        if (!received || rx_data.num_symbols < 6) return false;
-        for (size_t i = 0; i < rx_data.num_symbols; i++) { rx_buf[i].level0 = !rx_buf[i].level0; rx_buf[i].level1 = !rx_buf[i].level1; }
-
-        nvs_handle_t nvs;
-        if (nvs_open("ir_codes", NVS_READWRITE, &nvs) != ESP_OK) return false;
-        std::string key = button_name.substr(0, 15);
-        esp_err_t err = nvs_set_blob(nvs, key.c_str(), rx_buf.data(), rx_data.num_symbols * sizeof(rmt_symbol_word_t));
-        nvs_commit(nvs); nvs_close(nvs);
-        return err == ESP_OK;
-    }
-
-    bool SendSavedIr(const std::string& button_name) {
-        nvs_handle_t nvs;
-        if (nvs_open("ir_codes", NVS_READONLY, &nvs) != ESP_OK) return false;
-        std::string key = button_name.substr(0, 15);
-        size_t blob_size = 0;
-        if (nvs_get_blob(nvs, key.c_str(), nullptr, &blob_size) != ESP_OK || blob_size == 0) { nvs_close(nvs); return false; }
-        std::vector<rmt_symbol_word_t> syms(blob_size / sizeof(rmt_symbol_word_t));
-        nvs_get_blob(nvs, key.c_str(), syms.data(), &blob_size);
-        nvs_close(nvs);
-        return SendRawIr(syms);
-    }
-    void InitializeTools() {
-        auto& mcp = McpServer::GetInstance();
-
-        mcp.AddTool("self.ir.naucz", "Zapisz przycisk z pilota podczerwieni (TV, klimatyzacja, dekoder).",
-            PropertyList({ Property("przycisk", kPropertyTypeString) }),
-            [this](const PropertyList& props) -> ReturnValue {
-                std::string name = props["przycisk"].value<std::string>();
-                if (display_) display_->ShowNotification("Skieruj pilot i kliknij...", 8000);
-                bool ok = LearnAndSaveIr(name);
-                if (display_) display_->ShowNotification(ok ? "Zapisano pilot!" : "Nie wykryto IR", 2500);
-                return ok ? ("Zapisano kod podczerwieni dla przycisku: " + name) : "Nie odebrano sygnalu z pilota w 8 sekund.";
-            });
-
-        mcp.AddTool("self.ir.wyslij", "Wyslij sygnal podczerwieni IR do TV Samsung lub zapisany przycisk (tv_power, tv_vol_up, tv_vol_down, tv_ch_up, tv_ch_down, tv_mute lub nazwa nauczonego przycisku).",
-            PropertyList({ Property("przycisk", kPropertyTypeString) }),
-            [this](const PropertyList& props) -> ReturnValue {
-                std::string name = props["przycisk"].value<std::string>();
-                if (SendSavedIr(name)) return "Wyslano zapisany sygnal IR: " + name;
-                if (name == "tv_power")   { SendSamsungIr(0x0707, 0xFD02); return "Wyslano wlacz/wylacz TV Samsung."; }
-                if (name == "tv_vol_up")  { SendSamsungIr(0x0707, 0xF807); return "Podglosniono TV Samsung."; }
-                if (name == "tv_vol_down"){ SendSamsungIr(0x0707, 0xF40B); return "Sciszono TV Samsung."; }
-                if (name == "tv_ch_up")   { SendSamsungIr(0x0707, 0xED12); return "Przelaczono kanal w gore TV Samsung."; }
-                if (name == "tv_ch_down") { SendSamsungIr(0x0707, 0xEF10); return "Przelaczono kanal w dol TV Samsung."; }
-                if (name == "tv_mute")    { SendSamsungIr(0x0707, 0xF00F); return "Wyciszono TV Samsung."; }
-                return "Przycisk " + name + " nie jest jeszcze nauczony.";
-            });
-
-        mcp.AddTool("self.device.znajdz_mnie", "Uruchamia glosna 8-sekundowa syrene alarmowa i blyskanie ekranu.",
-            PropertyList(),
-            [this](const PropertyList& props) -> ReturnValue {
-                Application::GetInstance().Schedule([this]() {
-                    bool was_silent = s_silent_mode_global;
-                    s_silent_mode_global = false;
-                    AudioCodec* codec = GetAudioCodec();
-                    int prev_vol = codec ? codec->output_volume() : 75;
-                    if (codec) codec->SetOutputVolume(95);
-                    if (display_) display_->ShowNotification("ALARM! TUTAJ JESTEM!", 8000);
-                    const int sr = AUDIO_OUTPUT_SAMPLE_RATE;
-                    std::vector<int16_t> tone(sr / 4);
-                    for (int cycle = 0; cycle < 16; cycle++) {
-                        GetBacklight()->SetBrightness((cycle % 2 == 0) ? 90 : 10);
-                        int freq = (cycle % 2 == 0) ? 2600 : 3300;
-                        int period = sr / freq;
-                        for (size_t i = 0; i < tone.size(); i++) tone[i] = ((i % period) < (period / 2)) ? 20000 : -20000;
-                        if (codec) codec->OutputData(tone);
-                    }
-                    GetBacklight()->SetBrightness(45);
-                    if (codec) codec->SetOutputVolume(prev_vol);
-                    s_silent_mode_global = was_silent;
-                });
-                return "Uruchomiono glosna syrene lokalizacyjna!";
-            });
-
-        mcp.AddTool("self.device.tryb_cichy", "Wlacza lub wylacza tryb cichy w szkole (tylko tekst na ekranie, zero dzwieku).",
-            PropertyList(),
-            [this](const PropertyList& props) -> ReturnValue {
-                ToggleSilentMode();
-                return s_silent_mode_global ? "Wlaczono tryb cichy. Odpowiadam tylko tekstem na ekranie." : "Wylaczono tryb cichy.";
-            });
-
-        mcp.AddTool("self.device.latarka", "Wlacza lub wylacza latarke / lampke na ekranie. tryb: biala, ciepla, fioletowa, sos, wylacz.",
-            PropertyList({ Property("tryb", kPropertyTypeString) }),
-            [this](const PropertyList& props) -> ReturnValue {
-                std::string mode = props["tryb"].value<std::string>();
-                DisplayLockGuard lock(display_);
-                sos_mode_ = false;
-                if (mode == "wylacz" || mode == "off") {
-                    if (flashlight_overlay_) { lv_obj_del(flashlight_overlay_); flashlight_overlay_ = nullptr; }
-                    GetBacklight()->SetBrightness(45);
-                    return "Wylaczono latarke.";
-                }
-                if (!flashlight_overlay_) {
-                    flashlight_overlay_ = lv_obj_create(lv_screen_active());
-                    lv_obj_set_size(flashlight_overlay_, LV_HOR_RES, LV_VER_RES);
-                    lv_obj_set_style_radius(flashlight_overlay_, 0, 0);
-                    lv_obj_set_style_border_width(flashlight_overlay_, 0, 0);
-                }
-                if (mode == "ciepla" || mode == "warm") {
-                    lv_obj_set_style_bg_color(flashlight_overlay_, lv_color_hex(0xFFB347), 0);
-                    GetBacklight()->SetBrightness(75);
-                    return "Wlaczono ciepla bursztynowa lampke nocna.";
-                }
-                if (mode == "fioletowa" || mode == "purple" || mode == "violet") {
-                    lv_obj_set_style_bg_color(flashlight_overlay_, lv_color_hex(0x9D00FF), 0);
-                    GetBacklight()->SetBrightness(80);
-                    return "Wlaczono fioletowa lampke nastrojowa.";
-                }
-                if (mode == "sos") {
-                    sos_mode_ = true;
-                    lv_obj_set_style_bg_color(flashlight_overlay_, lv_color_hex(0xFF0000), 0);
-                    GetBacklight()->SetBrightness(85);
-                    return "Wlaczono swiatlo alarmowe SOS.";
-                }
-                lv_obj_set_style_bg_color(flashlight_overlay_, lv_color_hex(0xFFFFFF), 0);
-                GetBacklight()->SetBrightness(85);
-                return "Wlaczono jasna biala latarke.";
-            });
-        mcp.AddTool("self.device.budzik",
-            "Ustawia alarm / budzik na konkretna godzine (zapisywany trwale w urzadzeniu, np. godzina=17, minuta=40, etykieta='Nauka').",
-            PropertyList({
-                Property("godzina", kPropertyTypeInteger),
-                Property("minuta", kPropertyTypeInteger),
-                Property("etykieta", kPropertyTypeString)
-            }),
-            [this](const PropertyList& props) -> ReturnValue {
-                int h = props["godzina"].value<int>();
-                int m = props["minuta"].value<int>();
-                std::string lbl = props["etykieta"].value<std::string>();
-                if (h < 0 || h > 23 || m < 0 || m > 59) return "Podaj poprawna godzine (0-23) i minute (0-59).";
-                int slot = -1;
-                for (int i = 0; i < 4; i++) { if (!alarms_[i].active) { slot = i; break; } }
-                if (slot == -1) slot = 0;
-                alarms_[slot].active = true;
-                alarms_[slot].hour = h;
-                alarms_[slot].minute = m;
-                alarms_[slot].last_triggered_yday = -1;
-                snprintf(alarms_[slot].label, sizeof(alarms_[slot].label), "%s", lbl.c_str());
-                SaveAlarmsToNvs();
-                char buf[80];
-                snprintf(buf, sizeof(buf), "Ustawiono alarm %s na %02d:%02d.", lbl.c_str(), h, m);
-                if (display_) display_->ShowNotification(buf, 3000);
-                return std::string(buf);
-            });
-
-        mcp.AddTool("self.device.budzik_lista",
-            "Sprawdza zapisane alarmy / budziki lub usuwa wszystkie gdy wyczysc=true.",
-            PropertyList({ Property("wyczysc", kPropertyTypeBoolean) }),
-            [this](const PropertyList& props) -> ReturnValue {
-                if (props["wyczysc"].value<bool>()) {
-                    for (int i = 0; i < 4; i++) alarms_[i].active = false;
-                    SaveAlarmsToNvs();
-                    return "Usunieto wszystkie zapisane budziki.";
-                }
-                std::string res;
-                for (int i = 0; i < 4; i++) {
-                    if (alarms_[i].active) {
-                        char b[48];
-                        snprintf(b, sizeof(b), "%02d:%02d (%s), ", alarms_[i].hour, alarms_[i].minute, alarms_[i].label);
-                        res += b;
-                    }
-                }
-                return res.empty() ? "Nie masz obecnie zadnych ustawionych budzikow." : ("Aktywne alarmy: " + res);
-            });
-
-        mcp.AddTool("self.device.minutnik",
-            "Ustawia minutnik z paskiem odliczania pod paskiem statusu (czas w sekundach, np. 15 dla 15 sekund, 60 dla 1 minuty, 0 aby anulowac).",
-            PropertyList({ Property("sekundy", kPropertyTypeInteger) }),
-            [this](const PropertyList& props) -> ReturnValue {
-                int secs = props["sekundy"].value<int>();
-                if (secs <= 0) {
-                    timer_end_us_ = 0; timer_total_sec_ = 0;
-                    if (display_) { DisplayLockGuard lock(display_); if (timer_panel_) { lv_obj_del(timer_panel_); timer_panel_ = nullptr; timer_bar_ = nullptr; timer_label_ = nullptr; } }
-                    return "Anulowano minutnik.";
-                }
-                if (secs > 7200) secs = 7200;
-                timer_total_sec_ = secs;
-                timer_end_us_ = esp_timer_get_time() + (int64_t)secs * 1000000LL;
-                return "Ustawiono odliczanie na " + std::to_string(secs) + " sekund.";
-            });
-
-        mcp.AddTool("self.device.pomodoro",
-            "Uruchamia sesje nauki Pomodoro z paskiem postepu (podaj liczbe minut, domyslnie 25 minut nauki).",
-            PropertyList({ Property("minuty", kPropertyTypeInteger) }),
-            [this](const PropertyList& props) -> ReturnValue {
-                int mins = props["minuty"].value<int>();
-                if (mins <= 0) mins = 25;
-                if (mins > 120) mins = 120;
-                timer_total_sec_ = mins * 60;
-                timer_end_us_ = esp_timer_get_time() + (int64_t)timer_total_sec_ * 1000000LL;
-                if (display_) display_->ShowNotification(("POMODORO: " + std::to_string(mins) + " MIN").c_str(), 2500);
-                return "Uruchomiono sesje nauki Pomodoro na " + std::to_string(mins) + " minut.";
-            });
-
-        mcp.AddTool("self.device.mors",
-            "Koduje lub odkodowuje wiadomosc kodem Morse'a na ekranie z dzwiekiem telegrafu. tryb: zakoduj, odkoduj, zamknij.",
-            PropertyList({
-                Property("tryb", kPropertyTypeString),
-                Property("tekst", kPropertyTypeString)
-            }),
-            [this](const PropertyList& props) -> ReturnValue {
-                std::string mode = props["tryb"].value<std::string>();
-                std::string txt = props["tekst"].value<std::string>();
-                if (mode == "zamknij" || mode == "off") {
-                    DisplayLockGuard lock(display_);
-                    if (morse_panel_) { lv_obj_del(morse_panel_); morse_panel_ = nullptr; }
-                    return "Zamknieto okno kodu Morse'a.";
-                }
-                std::string out;
-                if (mode == "odkoduj" || mode == "decode") {
-                    std::string token;
-                    for (size_t i = 0; i <= txt.size(); i++) {
-                        char c = (i < txt.size()) ? txt[i] : ' ';
-                        if (c == '.' || c == '-') token += c;
-                        else {
-                            if (!token.empty()) { out += MorseToChar(token); token.clear(); }
-                            if (c == '/') out += ' ';
-                        }
-                    }
-                } else {
-                    for (char c : txt) {
-                        if (c == ' ') out += " / ";
-                        else {
-                            const char* m = CharToMorse(c);
-                            if (m) { if (!out.empty() && out.back() != ' ') out += ' '; out += m; }
-                        }
-                    }
-                }
-                if (display_) {
-                    DisplayLockGuard lock(display_);
-                    if (!morse_panel_) {
-                        morse_panel_ = lv_obj_create(lv_screen_active());
-                        lv_obj_set_size(morse_panel_, 126, 150);
-                        lv_obj_center(morse_panel_);
-                        lv_obj_set_style_bg_color(morse_panel_, lv_color_hex(0x0F172A), 0);
-                        lv_obj_set_style_border_color(morse_panel_, lv_color_hex(0x38BDF8), 0);
-                        lv_obj_set_style_border_width(morse_panel_, 2, 0);
-                    }
-                    lv_obj_clean(morse_panel_);
-                    lv_obj_t* lbl = lv_label_create(morse_panel_);
-                    lv_obj_set_width(lbl, 114);
-                    lv_label_set_long_mode(lbl, LV_LABEL_LONG_WRAP);
-                    lv_obj_set_style_text_color(lbl, lv_color_hex(0x38BDF8), 0);
-                    lv_label_set_text(lbl, out.c_str());
-                    lv_obj_center(lbl);
-                }
-                if (!s_silent_mode_global && mode != "odkoduj") {
-                    std::string morse_copy = out;
-                    Application::GetInstance().Schedule([this, morse_copy]() {
-                        AudioCodec* codec = GetAudioCodec();
-                        if (!codec) return;
-                        const int sr = AUDIO_OUTPUT_SAMPLE_RATE;
-                        int period = sr / 750;
-                        std::vector<int16_t> dit(sr / 14), dah(sr / 5), pause(sr / 14);
-                        for (size_t i = 0; i < dit.size(); i++) dit[i] = ((i % period) < (period / 2)) ? 16000 : -16000;
-                        for (size_t i = 0; i < dah.size(); i++) dah[i] = ((i % period) < (period / 2)) ? 16000 : -16000;
-                        for (char mc : morse_copy) {
-                            if (mc == '.') { codec->OutputData(dit); codec->OutputData(pause); }
-                            else if (mc == '-') { codec->OutputData(dah); codec->OutputData(pause); }
-                            else { vTaskDelay(pdMS_TO_TICKS(140)); }
-                        }
-                    });
-                }
-                return (mode == "odkoduj" ? "Odkodowana wiadomosc: " : "Zakodowano na ekranie: ") + out;
-            });
-        mcp.AddTool("self.device.stoper",
-            "Stoper / miernik czasu treningu lub arkusza (akcja: start, stop, wynik, zeruj).",
-            PropertyList({ Property("akcja", kPropertyTypeString) }),
-            [this](const PropertyList& props) -> ReturnValue {
-                std::string act = props["akcja"].value<std::string>();
-                int64_t now = esp_timer_get_time();
-                if (act == "start") {
-                    if (stopwatch_start_us_ == 0) stopwatch_start_us_ = now;
-                    PlayShortClickBeep();
-                    return "Stoper uruchomiony.";
-                }
-                if (act == "stop") {
-                    if (stopwatch_start_us_ > 0) {
-                        stopwatch_accum_us_ += (now - stopwatch_start_us_);
-                        stopwatch_start_us_ = 0;
-                    }
-                    PlayShortClickBeep();
-                }
-                if (act == "zeruj" || act == "reset") {
-                    stopwatch_start_us_ = 0;
-                    stopwatch_accum_us_ = 0;
-                    return "Stoper wyzerowany.";
-                }
-                int64_t total_us = stopwatch_accum_us_ + (stopwatch_start_us_ > 0 ? (now - stopwatch_start_us_) : 0);
-                int total_sec = (int)(total_us / 1000000LL);
-                int tenths = (int)((total_us % 1000000LL) / 100000LL);
-                char buf[48];
-                snprintf(buf, sizeof(buf), "Czas stopera: %d min %d,%d sek.", total_sec / 60, total_sec % 60, tenths);
-                if (display_) display_->ShowNotification(buf, 3000);
-                return std::string(buf);
-            });
-
-        mcp.AddTool("self.device.oddech",
-            "Uruchamia 32-sekundowe cwiczenie oddechowe antystresowe 4-4-4-4 z wizualizacja na ekranie.",
-            PropertyList(),
-            [this](const PropertyList& props) -> ReturnValue {
-                Application::GetInstance().Schedule([this]() {
-                    if (!display_) return;
-                    const char* steps[4] = { "WDECH (4s)...", "ZATRZYMAJ (4s)...", "WYDECH (4s)...", "PAUZA (4s)..." };
-                    for (int round = 0; round < 2; round++) {
-                        for (int s = 0; s < 4; s++) {
-                            display_->ShowNotification(steps[s], 3900);
-                            PlayShortClickBeep();
-                            vTaskDelay(pdMS_TO_TICKS(4000));
-                        }
-                    }
-                    display_->ShowNotification("SWIETNIE! PELEN SPOKOJ!", 3000);
-                });
-                return "Rozpoczynam cwiczenie oddechowe cztery cztery cztery cztery na ekranie.";
-            });
-
-        mcp.AddTool("self.device.karta_nauki",
-            "Wyswietla na ekranie przewijana karte nauki / teleprompter ze wzorem, sciaga lub definicja (tryb: pokaz lub zamknij).",
-            PropertyList({
-                Property("tryb", kPropertyTypeString),
-                Property("tresc", kPropertyTypeString)
-            }),
-            [this](const PropertyList& props) -> ReturnValue {
-                std::string mode = props["tryb"].value<std::string>();
-                DisplayLockGuard lock(display_);
-                if (mode == "zamknij" || mode == "off") {
-                    if (study_card_) { lv_obj_del(study_card_); study_card_ = nullptr; }
-                    return "Zamknieto karte nauki.";
-                }
-                std::string txt = props["tresc"].value<std::string>();
-                if (!study_card_) {
-                    study_card_ = lv_obj_create(lv_screen_active());
-                    lv_obj_set_size(study_card_, 126, 155);
-                    lv_obj_center(study_card_);
-                    lv_obj_set_style_bg_color(study_card_, lv_color_hex(0x1E1B4B), 0);
-                    lv_obj_set_style_border_color(study_card_, lv_color_hex(0xA855F7), 0);
-                    lv_obj_set_style_border_width(study_card_, 2, 0);
-                }
-                lv_obj_clean(study_card_);
-                lv_obj_t* lbl = lv_label_create(study_card_);
-                lv_obj_set_width(lbl, 112);
-                lv_label_set_long_mode(lbl, LV_LABEL_LONG_SCROLL_CIRCULAR);
-                lv_obj_set_style_text_color(lbl, lv_color_hex(0xF8FAFC), 0);
-                lv_label_set_text(lbl, txt.c_str());
-                lv_obj_center(lbl);
-                return "Wyswietlono karte nauki na ekranie.";
-            });
-
-        mcp.AddTool("self.device.szum_relaks", "Odtwarza kojacy szum do nauki lub zasypiania przez podana liczbe sekund (od 5 do 120).",
-            PropertyList({ Property("sekundy", kPropertyTypeInteger) }),
-            [this](const PropertyList& props) -> ReturnValue {
-                int secs = props["sekundy"].value<int>();
-                if (secs < 5) secs = 5;
-                if (secs > 120) secs = 120;
-                Application::GetInstance().Schedule([this, secs]() {
-                    AudioCodec* codec = GetAudioCodec();
-                    const int sr = AUDIO_OUTPUT_SAMPLE_RATE;
-                    std::vector<int16_t> noise(sr / 2);
-                    int16_t last = 0;
-                    for (int step = 0; step < secs * 2; step++) {
-                        for (size_t i = 0; i < noise.size(); i++) {
-                            int16_t white = (int16_t)((rand() % 6000) - 3000);
-                            last = (int16_t)((last * 7 + white) / 8);
-                            noise[i] = last;
-                        }
-                        if (codec) codec->OutputData(noise);
-                    }
-                });
-                return "Wlaczono kojacy szum na " + std::to_string(secs) + " sekund.";
-            });
-
-        mcp.AddTool("self.device.losuj", "Sprzetowy generator liczb losowych (np. rzut kostka 1-6, losowanie numeru z dziennika 1-35).",
-            PropertyList({
-                Property("od", kPropertyTypeInteger),
-                Property("do", kPropertyTypeInteger)
-            }),
-            [this](const PropertyList& props) -> ReturnValue {
-                int a = props["od"].value<int>();
-                int b = props["do"].value<int>();
-                if (b < a) { int t = a; a = b; b = t; }
-                int val = a + (int)(esp_random() % (uint32_t)(b - a + 1));
-                PlayShortClickBeep();
-                if (display_) display_->ShowNotification(("Wylosowano: " + std::to_string(val)).c_str(), 3000);
-                return "Wylosowana liczba to: " + std::to_string(val);
-            });
-
-        mcp.AddTool("self.device.status",
-            "Podaje pelny status urzadzenia: poziom baterii, prognoze czasu pracy/ladowania, stan Bluetooth, budziki, minutnik i tryb cichy.",
-            PropertyList(),
-            [this](const PropertyList& props) -> ReturnValue {
-                int lvl = 0; bool chg = false, dis = false;
-                GetBatteryLevel(lvl, chg, dis);
-                int active_alarms = 0;
-                for (int i = 0; i < 4; i++) if (alarms_[i].active) active_alarms++;
-                std::string s = "Bateria " + std::to_string(lvl) + " procent. ";
-                if (chg) {
-                    int mins_left = ((100 - lvl) * 55) / 100;
-                    s += "Trwa ladowanie (do pelna zostalo okolo " + std::to_string(mins_left) + " minut). ";
-                } else {
-                    int max_mins = bt_enabled_ ? 340 : 480;
-                    int mins_rem = (lvl * max_mins) / 100;
-                    s += "Szacowany czas pracy to okolo " + std::to_string(mins_rem / 60) + " godz. i " + std::to_string(mins_rem % 60) + " min. ";
-                }
-                s += bt_enabled_ ? (s_ble_conn_handle != BLE_HS_CONN_HANDLE_NONE ? ("Bluetooth polaczony z " + std::string(s_peer_device_name) + ". ") : "Bluetooth wlaczony. ") : "Bluetooth wylaczony. ";
-                s += "Aktywne budziki: " + std::to_string(active_alarms) + ". ";
-                if (s_silent_mode_global) s += "Wlaczony tryb cichy.";
-                return s;
-            });
-
-        mcp.AddTool("self.device.bateria", "Sprawdza poziom baterii oraz szacowany czas pracy lub czas do pelnego naladowania.",
-            PropertyList(),
-            [this](const PropertyList& props) -> ReturnValue {
-                int lvl = 0; bool chg = false, dis = false;
-                if (!GetBatteryLevel(lvl, chg, dis)) return "Nie udalo sie odczytac poziomu baterii.";
-                if (chg) {
-                    int mins_left = ((100 - lvl) * 55) / 100;
-                    if (mins_left < 1 && lvl < 100) mins_left = 1;
-                    return "Poziom baterii wynosi " + std::to_string(lvl) + " procent. Urzadzenie jest teraz ladowane, do pelnego naladowania zostalo okolo " + std::to_string(mins_left) + " minut.";
-                }
-                int max_mins = bt_enabled_ ? 340 : 480;
-                int mins_rem = (lvl * max_mins) / 100;
-                return "Poziom baterii wynosi " + std::to_string(lvl) + " procent. Przy obecnym trybie oszczedzania energii wystarczy na okolo " + std::to_string(mins_rem / 60) + " godzin i " + std::to_string(mins_rem % 60) + " minut pracy.";
-            });
-        mcp.AddTool("self.bluetooth.zasilanie",
-            "Wlacza lub wylacza modul Bluetooth w urzadzeniu (stan: wlacz lub wylacz). Wylaczenie oszczedza baterie.",
-            PropertyList({ Property("stan", kPropertyTypeString) }),
-            [this](const PropertyList& props) -> ReturnValue {
-                std::string st = props["stan"].value<std::string>();
-                if (st == "wlacz" || st == "on") {
-                    SetBluetoothPower(true);
-                    return "Wlaczono Bluetooth. Na ekranie widoczny jest status Nieswiszczuk.";
-                }
-                SetBluetoothPower(false);
-                return "Wylaczono Bluetooth dla oszczedzania baterii.";
-            });
-
-        mcp.AddTool("self.bluetooth.status", "Sprawdza czy Bluetooth jest wlaczony oraz nazwe sparowanego telefonu.",
-            PropertyList(),
-            [this](const PropertyList& props) -> ReturnValue {
-                if (!bt_enabled_) return "Bluetooth jest teraz wylaczony. Powiedz Wlacz Bluetooth, aby go uruchomic.";
-                if (s_ble_conn_handle == BLE_HS_CONN_HANDLE_NONE) return "Bluetooth jest wlaczony (widoczny jako Nieswiszczuk), ale zaden telefon nie jest jeszcze podlaczony.";
-                return std::string("Bluetooth wlaczony i polaczony z urzadzeniem ") + s_peer_device_name + " (" + s_peer_addr_str + ").";
-            });
-
-        mcp.AddTool("self.bluetooth.pilot",
-            "Pilot Mysz/Klawiatura Bluetooth (Nieswiszczuk). akcja: zdjecie, nagrywaj, zakoncz_nagrywanie, pauza, nastepny, poprzedni, glosniej, ciszej, tiktok_nastepny, tiktok_poprzedni, tiktok_polub, wpisz_tekst (podaj zapytanie), wstecz.",
-            PropertyList({
-                Property("akcja", kPropertyTypeString),
-                Property("zapytanie", kPropertyTypeString)
-            }),
-            [this](const PropertyList& props) -> ReturnValue {
-                if (!bt_enabled_) {
-                    SetBluetoothPower(true);
-                    return "Wlaczylem Bluetooth Nieswiszczuk. Polacz teraz telefon w ustawieniach Bluetooth.";
-                }
-                if (s_ble_conn_handle == BLE_HS_CONN_HANDLE_NONE) {
-                    return "Telefon nie jest polaczony przez Bluetooth. Wybierz Nieswiszczuk w ustawieniach Bluetooth telefonu.";
-                }
-                std::string act = props["akcja"].value<std::string>();
-                std::string query = props["zapytanie"].value<std::string>();
-                if (act == "pauza" || act == "play_pause")  { SendBleConsumerKey(0x00CD); return "Przelaczono odtwarzanie/pauze."; }
-                if (act == "nastepny" || act == "next")     { SendBleConsumerKey(0x00B5); return "Nastepny utwor."; }
-                if (act == "poprzedni" || act == "prev")    { SendBleConsumerKey(0x00B6); return "Poprzedni utwor."; }
-                if (act == "zdjecie" || act == "nagrywaj" || act == "zakoncz_nagrywanie" || act == "glosniej") {
-                    SendBleConsumerKey(0x00E9);
-                    return "Wyslano sygnal aparatu / glosniej do " + std::string(s_peer_device_name) + ".";
-                }
-                if (act == "ciszej")                        { SendBleConsumerKey(0x00EA); return "Sciszono telefon."; }
-                if (act == "tiktok_nastepny")               { SendBleMouseScroll(true); return "Przewinieto na kolejny filmik."; }
-                if (act == "tiktok_poprzedni")              { SendBleMouseScroll(false); return "Przewinieto na poprzedni filmik."; }
-                if (act == "tiktok_polub")                  { SendBleMouseDoubleClick(); return "Polubiono filmik."; }
-                if (act == "wpisz_tekst" || act == "tiktok_szukaj") { SendBleTypeText(query); return "Wpisano tekst: " + query; }
-                if (act == "wstecz")                        { SendBleConsumerKey(0x0224); return "Cofnieto ekran w telefonie."; }
-                return "Nieznana akcja pilota Bluetooth: " + act;
-            });
-    }
     void InitializeSpi() {
         spi_bus_config_t buscfg = {};
         buscfg.mosi_io_num = DISPLAY_MOSI_PIN;
-        buscfg.miso_io_num = GPIO_NUM_NC;
+        buscfg.miso_io_num = DISPLAY_MISO_PIN;
         buscfg.sclk_io_num = DISPLAY_CLK_PIN;
         buscfg.quadwp_io_num = GPIO_NUM_NC;
         buscfg.quadhd_io_num = GPIO_NUM_NC;
@@ -1233,124 +797,469 @@ private:
 
         esp_lcd_panel_reset(panel);
         esp_lcd_panel_init(panel);
-        esp_lcd_panel_set_gap(panel, 0, 0);
         esp_lcd_panel_invert_color(panel, DISPLAY_INVERT_COLOR);
         esp_lcd_panel_swap_xy(panel, DISPLAY_SWAP_XY);
         esp_lcd_panel_mirror(panel, DISPLAY_MIRROR_X, DISPLAY_MIRROR_Y);
-        esp_lcd_panel_disp_on_off(panel, true);
+        display_ = new SpiLcdDisplay(panel_io, panel, DISPLAY_WIDTH, DISPLAY_HEIGHT, DISPLAY_OFFSET_X, DISPLAY_OFFSET_Y,
+            DISPLAY_MIRROR_X, DISPLAY_MIRROR_Y, DISPLAY_SWAP_XY);
+    }
 
-        display_ = new SpiLcdDisplay(panel_io, panel,
-                                     DISPLAY_WIDTH, DISPLAY_HEIGHT, DISPLAY_OFFSET_X, DISPLAY_OFFSET_Y,
-                                     DISPLAY_MIRROR_X, DISPLAY_MIRROR_Y, DISPLAY_SWAP_XY);
+    void InitializeTools() {
+        auto& mcp = McpServer::GetInstance();
+
+        mcp.AddTool("self.device.bateria", "Sprawdz stan baterii, napiecie, ladowanie i szacowany czas pracy.",
+            PropertyList(), [this](const PropertyList& props) -> ReturnValue {
+                int mv = pmic_ ? pmic_->readVbat() : 0;
+                bool chg = pmic_ ? pmic_->isCharging() : false;
+                int pct = (mv - 3300) * 100 / 880;
+                if (pct > 100) pct = 100;
+                if (pct < 0) pct = 0;
+                int mins_left = (pct * 480) / 100;
+                char buf[160];
+                snprintf(buf, sizeof(buf), "Bateria: %d procent (%d miliwoltow), ladowanie: %s, szacowany czas pracy: okolo %d godzin i %d minut.",
+                    pct, mv, chg ? "tak" : "nie", mins_left / 60, mins_left % 60);
+                return std::string(buf);
+            });
+
+        mcp.AddTool("self.device.budzik", "Ustaw lub usun budzik na konkretna godzine (godzina 0-23, minuta 0-59, etykieta).",
+            PropertyList({
+                Property("godzina", kPropertyTypeInteger),
+                Property("minuta", kPropertyTypeInteger),
+                Property("etykieta", kPropertyTypeString)
+            }),
+            [this](const PropertyList& props) -> ReturnValue {
+                int h = props["godzina"].value<int>();
+                int m = props["minuta"].value<int>();
+                std::string lbl = props["etykieta"].value<std::string>();
+                if (h < 0) {
+                    for (int i = 0; i < 4; i++) alarms_[i].active = false;
+                    SaveAlarmsToNvs();
+                    return "Wszystkie budziki usuniete.";
+                }
+                int slot = 0;
+                for (int i = 0; i < 4; i++) { if (!alarms_[i].active) { slot = i; break; } }
+                alarms_[slot].active = true;
+                alarms_[slot].hour = h % 24;
+                alarms_[slot].minute = m % 60;
+                alarms_[slot].last_triggered_yday = -1;
+                snprintf(alarms_[slot].label, sizeof(alarms_[slot].label), "%s", lbl.empty() ? "BUDZIK" : lbl.c_str());
+                SaveAlarmsToNvs();
+                char buf[96];
+                snprintf(buf, sizeof(buf), "Ustawiono budzik na %02d:%02d (%s).", alarms_[slot].hour, alarms_[slot].minute, alarms_[slot].label);
+                if (display_) display_->ShowNotification(buf, 3000);
+                return std::string(buf);
+            });
+
+        mcp.AddTool("self.device.minutnik", "Ustaw lub anuluj minutnik odliczajacy czas w sekundach.",
+            PropertyList({ Property("sekundy", kPropertyTypeInteger) }),
+            [this](const PropertyList& props) -> ReturnValue {
+                int sec = props["sekundy"].value<int>();
+                if (sec <= 0) {
+                    timer_end_us_ = 0;
+                    timer_total_sec_ = 0;
+                    Application::GetInstance().Schedule([this]() {
+                        if (display_) {
+                            DisplayLockGuard lock(display_);
+                            if (timer_panel_) { lv_obj_del(timer_panel_); timer_panel_ = nullptr; timer_bar_ = nullptr; timer_label_ = nullptr; }
+                            display_->ShowNotification("Minutnik anulowany", 2000);
+                        }
+                    });
+                    return "Minutnik anulowany.";
+                }
+                timer_total_sec_ = sec;
+                timer_end_us_ = esp_timer_get_time() + (int64_t)sec * 1000000LL;
+                char buf[64];
+                snprintf(buf, sizeof(buf), "Ustawiono minutnik na %d sekund.", sec);
+                return std::string(buf);
+            });
+
+        mcp.AddTool("self.device.pomodoro", "Uruchom sesje nauki Pomodoro (25 minut nauki lub 5 minut przerwy).",
+            PropertyList({ Property("tryb", kPropertyTypeString) }),
+            [this](const PropertyList& props) -> ReturnValue {
+                std::string tryb = props["tryb"].value<std::string>();
+                int sec = (tryb == "przerwa") ? 300 : 1500;
+                timer_total_sec_ = sec;
+                timer_end_us_ = esp_timer_get_time() + (int64_t)sec * 1000000LL;
+                if (display_) display_->ShowNotification(tryb == "przerwa" ? "PRZERWA 5 MIN" : "POMODORO 25 MIN", 3000);
+                return (tryb == "przerwa") ? "Start 5 minut przerwy!" : "Start 25 minut skupienia Pomodoro!";
+            });
+
+        mcp.AddTool("self.device.stoper", "Steruj stoperem (akcja: start, stop, reset).",
+            PropertyList({ Property("akcja", kPropertyTypeString) }),
+            [this](const PropertyList& props) -> ReturnValue {
+                std::string act = props["akcja"].value<std::string>();
+                int64_t now = esp_timer_get_time();
+                if (act == "start") {
+                    if (stopwatch_start_us_ == 0) stopwatch_start_us_ = now;
+                    if (display_) display_->ShowNotification("STOPER: START", 2000);
+                    return "Stoper uruchomiony.";
+                } else if (act == "stop") {
+                    if (stopwatch_start_us_ > 0) {
+                        stopwatch_accum_us_ += (now - stopwatch_start_us_);
+                        stopwatch_start_us_ = 0;
+                    }
+                    int sec = (int)(stopwatch_accum_us_ / 1000000LL);
+                    char buf[64];
+                    snprintf(buf, sizeof(buf), "Stoper zatrzymany: %d minut i %d sekund.", sec / 60, sec % 60);
+                    if (display_) display_->ShowNotification(buf, 3500);
+                    return std::string(buf);
+                } else {
+                    stopwatch_start_us_ = 0;
+                    stopwatch_accum_us_ = 0;
+                    if (display_) display_->ShowNotification("STOPER: 00:00", 2000);
+                    return "Stoper wyzerowany.";
+                }
+            });
+
+        mcp.AddTool("self.device.oddech", "Uruchom cwiczenie oddechowe 4-4-4 na uspokojenie przed sprawdzianem lub wystepem.",
+            PropertyList(), [this](const PropertyList& props) -> ReturnValue {
+                Application::GetInstance().Schedule([this]() {
+                    for (int cycle = 0; cycle < 2; cycle++) {
+                        if (display_) display_->ShowNotification("WDECH (4 sekundy)...", 3800);
+                        GetBacklight()->SetBrightness(85);
+                        vTaskDelay(pdMS_TO_TICKS(4000));
+                        if (display_) display_->ShowNotification("ZATRZYMAJ POWIETRZE (4s)...", 3800);
+                        vTaskDelay(pdMS_TO_TICKS(4000));
+                        if (display_) display_->ShowNotification("SPOKOJNY WYDECH (4s)...", 3800);
+                        GetBacklight()->SetBrightness(20);
+                        vTaskDelay(pdMS_TO_TICKS(4000));
+                    }
+                    GetBacklight()->SetBrightness(45);
+                    if (display_) display_->ShowNotification("BRAWO! PELEN SPOKOJ", 2500);
+                });
+                return "Rozpoczynam cwiczenie oddechowe na ekranie.";
+            });
+
+        mcp.AddTool("self.device.mors", "Koduj lub odkoduj wiadomosc alfabetem Morse'a na ekranie.",
+            PropertyList({
+                Property("tryb", kPropertyTypeString),
+                Property("tekst", kPropertyTypeString)
+            }),
+            [this](const PropertyList& props) -> ReturnValue {
+                std::string tryb = props["tryb"].value<std::string>();
+                std::string txt = props["tekst"].value<std::string>();
+                std::string result_str;
+                if (tryb == "odkoduj") {
+                    std::string cur;
+                    for (size_t i = 0; i <= txt.size(); i++) {
+                        char c = (i < txt.size()) ? txt[i] : ' ';
+                        if (c == '.' || c == '-') cur += c;
+                        else if (c == '/') { if (!cur.empty()) { result_str += MorseToChar(cur); cur.clear(); } result_str += ' '; }
+                        else { if (!cur.empty()) { result_str += MorseToChar(cur); cur.clear(); } }
+                    }
+                } else {
+                    for (char c : txt) {
+                        if (c == ' ') { result_str += "/ "; continue; }
+                        const char* m = CharToMorse(c);
+                        if (m) { result_str += m; result_str += ' '; }
+                    }
+                }
+                Application::GetInstance().Schedule([this, result_str]() {
+                    if (!display_) return;
+                    DisplayLockGuard lock(display_);
+                    if (morse_panel_) { lv_obj_del(morse_panel_); morse_panel_ = nullptr; }
+                    morse_panel_ = lv_obj_create(lv_screen_active());
+                    lv_obj_set_size(morse_panel_, 131, 130);
+                    lv_obj_align(morse_panel_, LV_ALIGN_CENTER, 0, 10);
+                    lv_obj_set_style_bg_color(morse_panel_, lv_color_hex(0x0B132B), 0);
+                    lv_obj_set_style_border_color(morse_panel_, lv_color_hex(0x38BDF8), 0);
+                    lv_obj_set_style_border_width(morse_panel_, 2, 0);
+                    lv_obj_set_style_radius(morse_panel_, 10, 0);
+                    lv_obj_t* lbl = lv_label_create(morse_panel_);
+                    lv_label_set_long_mode(lbl, LV_LABEL_LONG_WRAP);
+                    lv_obj_set_width(lbl, 118);
+                    lv_label_set_text(lbl, result_str.c_str());
+                    lv_obj_set_style_text_color(lbl, lv_color_hex(0xFFFFFF), 0);
+                    lv_obj_center(lbl);
+                });
+                return (tryb == "odkoduj") ? ("Odkodowano tekst: " + result_str) : ("Zakodowano Morse'em na ekranie: " + result_str);
+            });
+
+        mcp.AddTool("self.device.karta_nauki", "Wyswietl wzor, definicje lub fiszke na ekranie (wyslij pusty tekst aby zamknac).",
+            PropertyList({
+                Property("tytul", kPropertyTypeString),
+                Property("tresc", kPropertyTypeString)
+            }),
+            [this](const PropertyList& props) -> ReturnValue {
+                std::string title = props["tytul"].value<std::string>();
+                std::string body = props["tresc"].value<std::string>();
+                Application::GetInstance().Schedule([this, title, body]() {
+                    if (!display_) return;
+                    DisplayLockGuard lock(display_);
+                    if (study_card_) { lv_obj_del(study_card_); study_card_ = nullptr; }
+                    if (body.empty()) return;
+                    study_card_ = lv_obj_create(lv_screen_active());
+                    lv_obj_set_size(study_card_, 131, 150);
+                    lv_obj_align(study_card_, LV_ALIGN_CENTER, 0, 8);
+                    lv_obj_set_style_bg_color(study_card_, lv_color_hex(0x102A43), 0);
+                    lv_obj_set_style_border_color(study_card_, lv_color_hex(0x38BDF8), 0);
+                    lv_obj_set_style_border_width(study_card_, 2, 0);
+                    lv_obj_set_style_radius(study_card_, 10, 0);
+                    lv_obj_t* lbl = lv_label_create(study_card_);
+                    lv_label_set_long_mode(lbl, LV_LABEL_LONG_WRAP);
+                    lv_obj_set_width(lbl, 118);
+                    std::string full = title + "\n\n" + body;
+                    lv_label_set_text(lbl, full.c_str());
+                    lv_obj_set_style_text_color(lbl, lv_color_hex(0xFFFFFF), 0);
+                    lv_obj_center(lbl);
+                });
+                return body.empty() ? "Zamknieto karte nauki." : "Wyswietlono karte nauki na ekranie.";
+            });
+
+        mcp.AddTool("self.device.latarka", "Steruj latarka ekranowa (tryb: wlacz, wylacz, sos).",
+            PropertyList({ Property("tryb", kPropertyTypeString) }),
+            [this](const PropertyList& props) -> ReturnValue {
+                std::string mode = props["tryb"].value<std::string>();
+                Application::GetInstance().Schedule([this, mode]() {
+                    if (!display_) return;
+                    DisplayLockGuard lock(display_);
+                    if (mode == "wylacz") {
+                        sos_mode_ = false;
+                        if (flashlight_overlay_) { lv_obj_del(flashlight_overlay_); flashlight_overlay_ = nullptr; }
+                        GetBacklight()->SetBrightness(45);
+                    } else {
+                        sos_mode_ = (mode == "sos");
+                        if (!flashlight_overlay_) {
+                            flashlight_overlay_ = lv_obj_create(lv_screen_active());
+                            lv_obj_set_size(flashlight_overlay_, DISPLAY_WIDTH, DISPLAY_HEIGHT);
+                            lv_obj_set_pos(flashlight_overlay_, 0, 0);
+                            lv_obj_set_style_border_width(flashlight_overlay_, 0, 0);
+                            lv_obj_set_style_radius(flashlight_overlay_, 0, 0);
+                        }
+                        lv_obj_set_style_bg_color(flashlight_overlay_, lv_color_hex(0xFFFFFF), 0);
+                        GetBacklight()->SetBrightness(85);
+                    }
+                });
+                return "Latarka: " + mode;
+            });
+
+        mcp.AddTool("self.device.tryb_cichy", "Wlacz lub wylacz tryb cichy (glosnik 0 procent, odpowiedzi tylko tekstem na ekranie).",
+            PropertyList({ Property("wlacz", kPropertyTypeBoolean) }),
+            [this](const PropertyList& props) -> ReturnValue {
+                bool want = props["wlacz"].value<bool>();
+                if (want != s_silent_mode_global) ToggleSilentMode();
+                return want ? "Tryb cichy wlaczony." : "Tryb glosowy przywrocony.";
+            });
+
+        mcp.AddTool("self.ir.wyslij", "Wyslij sygnal podczerwieni IR do TV Samsung lub zapisanego pilota (przycisk: tv_power, tv_vol_up, tv_vol_down, tv_ch_up, tv_ch_down, tv_mute).",
+            PropertyList({ Property("przycisk", kPropertyTypeString) }),
+            [this](const PropertyList& props) -> ReturnValue {
+                std::string name = props["przycisk"].value<std::string>();
+                if (SendSavedIr(name)) return "Wyslano zapisany sygnal IR: " + name;
+                if (name == "tv_power")   { SendSamsungIr(0x0707, 0xFD02); return "Wyslano zasilanie TV."; }
+                if (name == "tv_vol_up")  { SendSamsungIr(0x0707, 0xF807); return "Podglosniono TV."; }
+                if (name == "tv_vol_down"){ SendSamsungIr(0x0707, 0xF40B); return "Sciszono TV."; }
+                if (name == "tv_ch_up")   { SendSamsungIr(0x0707, 0xED12); return "Przelaczono kanal w gore."; }
+                if (name == "tv_ch_down") { SendSamsungIr(0x0707, 0xEF10); return "Przelaczono kanal w dol."; }
+                if (name == "tv_mute")    { SendSamsungIr(0x0707, 0xF00F); return "Wyciszono TV."; }
+                return "Przycisk " + name + " nie jest jeszcze nauczony.";
+            });
+
+        mcp.AddTool("self.audio.odtworz",
+            "Odtwarza strumien audio (plik WAV 24kHz lub strumien proxy) bezposrednio na glosniku M5StickS3.",
+            PropertyList({
+                Property("url", kPropertyTypeString),
+                Property("tytul", kPropertyTypeString)
+            }),
+            [this](const PropertyList& props) -> ReturnValue {
+                std::string url = props["url"].value<std::string>();
+                std::string title = props["tytul"].value<std::string>();
+                StartAudioStream(url, title);
+                return "Odtwarzam na glosniku: " + title + ". Kliknij przycisk BOOT lub powiedz Stop, aby zatrzymac.";
+            });
+
+        mcp.AddTool("self.audio.stop", "Zatrzymuje aktualnie odtwarzany strumien audio lub metronom.",
+            PropertyList(),
+            [this](const PropertyList& props) -> ReturnValue {
+                stream_stop_flag_ = true;
+                if (display_) display_->ShowNotification("Zatrzymano audio", 2000);
+                return "Zatrzymalem odtwarzanie.";
+            });
+
+        mcp.AddTool("self.audio.metronom",
+            "Muzyczny i taneczny metronom z akcentem na 1 (podaj tempo bpm od 50 do 200 oraz liczbe uderzen np. 32).",
+            PropertyList({
+                Property("bpm", kPropertyTypeInteger),
+                Property("uderzenia", kPropertyTypeInteger)
+            }),
+            [this](const PropertyList& props) -> ReturnValue {
+                int bpm = props["bpm"].value<int>();
+                int beats = props["uderzenia"].value<int>();
+                if (bpm < 50) bpm = 50;
+                if (bpm > 200) bpm = 200;
+                if (beats <= 0) beats = 32;
+                if (beats > 128) beats = 128;
+                stream_stop_flag_ = false;
+                Application::GetInstance().Schedule([this, bpm, beats]() {
+                    AudioCodec* codec = GetAudioCodec();
+                    if (!codec || s_silent_mode_global) return;
+                    const int sr = AUDIO_OUTPUT_SAMPLE_RATE;
+                    int beat_ms = 60000 / bpm;
+                    std::vector<int16_t> tick_hi(sr / 25), tick_lo(sr / 25);
+                    for (size_t i = 0; i < tick_hi.size(); i++) tick_hi[i] = ((i % (sr / 1600)) < (sr / 3200)) ? 18000 : -18000;
+                    for (size_t i = 0; i < tick_lo.size(); i++) tick_lo[i] = ((i % (sr / 1000)) < (sr / 2000)) ? 13000 : -13000;
+                    for (int b = 0; b < beats && !stream_stop_flag_; b++) {
+                        codec->OutputData((b % 4 == 0) ? tick_hi : tick_lo);
+                        if (beat_ms > 45) vTaskDelay(pdMS_TO_TICKS(beat_ms - 40));
+                    }
+                });
+                return "Uruchomilem metronom " + std::to_string(bpm) + " BPM na " + std::to_string(beats) + " uderzen.";
+            });
+
+        mcp.AddTool("self.audio.melodia", "Odtwarza na glosniku urzadzenia wbudowana melodie (typ: sukces, relaks, pobudka).",
+            PropertyList({ Property("typ", kPropertyTypeString) }),
+            [this](const PropertyList& props) -> ReturnValue {
+                std::string typ = props["typ"].value<std::string>();
+                Application::GetInstance().Schedule([this, typ]() {
+                    AudioCodec* codec = GetAudioCodec();
+                    if (!codec || s_silent_mode_global) return;
+                    const int sr = AUDIO_OUTPUT_SAMPLE_RATE;
+                    std::vector<int16_t> note(sr / 5);
+                    int freqs[5] = { 523, 659, 784, 1046, 784 };
+                    if (typ == "relaks") { int f2[5] = { 392, 440, 523, 587, 523 }; memcpy(freqs, f2, sizeof(freqs)); }
+                    for (int n = 0; n < 5; n++) {
+                        int period = sr / freqs[n];
+                        for (size_t i = 0; i < note.size(); i++) note[i] = ((i % period) < (period / 2)) ? 14000 : -14000;
+                        codec->OutputData(note);
+                        vTaskDelay(pdMS_TO_TICKS(40));
+                    }
+                });
+                return "Odtworzylem melodie " + typ + " na glosniku!";
+            });
+
+        mcp.AddTool("self.bluetooth.zasilanie", "Wlacz lub wylacz Bluetooth (akcja: wlacz, wylacz, status).",
+            PropertyList({ Property("akcja", kPropertyTypeString) }),
+            [this](const PropertyList& props) -> ReturnValue {
+                std::string act = props["akcja"].value<std::string>();
+                if (act == "wlacz") {
+                    SetBluetoothPower(true);
+                    return "Bluetooth wlaczony. W telefonie polacz sie z urzadzeniem Nieswiszczuk.";
+                } else if (act == "wylacz") {
+                    SetBluetoothPower(false);
+                    return "Bluetooth wylaczony.";
+                }
+                if (!bt_enabled_) return "Bluetooth wylaczony.";
+                if (s_ble_conn_handle != BLE_HS_CONN_HANDLE_NONE) {
+                    return std::string("Bluetooth polaczony z: ") + s_peer_device_name + " (" + s_peer_addr_str + ").";
+                }
+                return "Bluetooth aktywny, czeka na polaczenie jako Nieswiszczuk.";
+            });
+
+        mcp.AddTool("self.bluetooth.pilot",
+            "Steruj smartfonem/komputerem przez Bluetooth (akcja: play_pause, nastepny, poprzedni, glosniej, scisz, wycisz, aparat, strona_glowna, wstecz, enter, w gore, w dol, spacja, polub).",
+            PropertyList({
+                Property("akcja", kPropertyTypeString),
+                Property("tekst", kPropertyTypeString)
+            }),
+            [this](const PropertyList& props) -> ReturnValue {
+                std::string act = props["akcja"].value<std::string>();
+                std::string txt = props["tekst"].value<std::string>();
+                if (!bt_enabled_) return "Najpierw wlacz Bluetooth komenda Wlacz Bluetooth.";
+                if (s_ble_conn_handle == BLE_HS_CONN_HANDLE_NONE) return "Polacz w ustawieniach telefonu urzadzenie Nieswiszczuk.";
+                if (!txt.empty()) {
+                    SendBleTypeText(txt);
+                    return "Wpisano na telefonie: " + txt;
+                }
+                if (act == "play_pause")    { SendBleConsumerKey(0x00CD); return "Play/Pauza."; }
+                if (act == "nastepny")      { SendBleConsumerKey(0x00B5); return "Nastepny utwor."; }
+                if (act == "poprzedni")     { SendBleConsumerKey(0x00B6); return "Poprzedni utwor."; }
+                if (act == "glosniej")      { SendBleConsumerKey(0x00E9); return "Glosniej."; }
+                if (act == "scisz")         { SendBleConsumerKey(0x00EA); return "Sciszono."; }
+                if (act == "wycisz")        { SendBleConsumerKey(0x00E2); return "Wyciszono."; }
+                if (act == "aparat")        { SendBleConsumerKey(0x00EA); return "Zrobiono zdjecie aparatem."; }
+                if (act == "strona_glowna") { SendBleConsumerKey(0x0223); return "Ekran glowny."; }
+                if (act == "wstecz")        { SendBleConsumerKey(0x0224); return "Wstecz."; }
+                if (act == "enter")         { SendBleKbdKey(0, 0x28); return "Enter."; }
+                if (act == "spacja")        { SendBleKbdKey(0, 0x2C); return "Spacja."; }
+                if (act == "w dol")         { SendBleMouseScroll(true); return "Przesunieto w dol."; }
+                if (act == "w gore")        { SendBleMouseScroll(false); return "Przesunieto w gore."; }
+                if (act == "polub")         { SendBleMouseDoubleClick(); return "Polubiono podwojnym kliknieciem."; }
+                return "Nieznana akcja pilota.";
+            });
     }
 
     void InitializeButtons() {
         boot_button_.OnClick([this]() {
             idle_seconds_ = 0; dim_level_ = 0; sos_mode_ = false;
-            if (flashlight_overlay_ || morse_panel_ || study_card_) {
-                DisplayLockGuard lock(display_);
-                if (flashlight_overlay_) { lv_obj_del(flashlight_overlay_); flashlight_overlay_ = nullptr; }
-                if (morse_panel_) { lv_obj_del(morse_panel_); morse_panel_ = nullptr; }
-                if (study_card_) { lv_obj_del(study_card_); study_card_ = nullptr; }
-                GetBacklight()->SetBrightness(45);
+            stream_stop_flag_ = true;
+            if (flashlight_overlay_ != nullptr || morse_panel_ != nullptr || study_card_ != nullptr) {
+                Application::GetInstance().Schedule([this]() {
+                    if (!display_) return;
+                    DisplayLockGuard lock(display_);
+                    if (flashlight_overlay_) { lv_obj_del(flashlight_overlay_); flashlight_overlay_ = nullptr; }
+                    if (morse_panel_) { lv_obj_del(morse_panel_); morse_panel_ = nullptr; }
+                    if (study_card_) { lv_obj_del(study_card_); study_card_ = nullptr; }
+                    GetBacklight()->SetBrightness(45);
+                });
                 return;
             }
             GetBacklight()->SetBrightness(45);
             auto& app = Application::GetInstance();
-            if (app.GetDeviceState() == kDeviceStateStarting && !WifiManager::GetInstance().IsConnected()) {
+            if (app.GetDeviceState() == kDeviceStateStarting) {
                 EnterWifiConfigMode();
+                return;
             }
             app.ToggleChatState();
         });
 
+        boot_button_.OnDoubleClick([this]() {
+            idle_seconds_ = 0; dim_level_ = 0;
+            ToggleSilentMode();
+        });
+
         user_button_.OnClick([this]() {
             idle_seconds_ = 0; dim_level_ = 0;
-            GetBacklight()->SetBrightness(45);
-            if (bt_enabled_ && s_ble_conn_handle != BLE_HS_CONN_HANDLE_NONE) {
-                SendBleConsumerKey(0x00E9);
-                PlayShortClickBeep();
-                if (display_) display_->ShowNotification("BT: Zdjecie / Klik!", 1500);
-                return;
-            }
-            AudioCodec* codec = GetAudioCodec();
-            if (codec && !s_silent_mode_global) {
-                codec->SetOutputVolume(75);
-                PlayShortClickBeep();
-            }
+            if (s_silent_mode_global) return;
+            auto codec = GetAudioCodec();
+            int vol = codec->output_volume() + 15;
+            if (vol > 100) vol = 25;
+            codec->SetOutputVolume(vol);
+            PlayShortClickBeep();
+            char buf[32];
+            snprintf(buf, sizeof(buf), "GLOSNOSC: %d%%", vol);
+            GetDisplay()->ShowNotification(buf, 1500);
         });
 
         user_button_.OnDoubleClick([this]() {
-            idle_seconds_ = 0; dim_level_ = 0; sos_mode_ = false;
-            DisplayLockGuard lock(display_);
-            if (flashlight_overlay_) {
-                lv_obj_del(flashlight_overlay_);
-                flashlight_overlay_ = nullptr;
-                GetBacklight()->SetBrightness(45);
-            } else {
-                flashlight_overlay_ = lv_obj_create(lv_screen_active());
-                lv_obj_set_size(flashlight_overlay_, LV_HOR_RES, LV_VER_RES);
-                lv_obj_set_style_radius(flashlight_overlay_, 0, 0);
-                lv_obj_set_style_border_width(flashlight_overlay_, 0, 0);
-                lv_obj_set_style_bg_color(flashlight_overlay_, lv_color_hex(0xFFB347), 0);
-                GetBacklight()->SetBrightness(75);
-            }
+            idle_seconds_ = 0; dim_level_ = 0;
+            bool next_state = !bt_enabled_;
+            SetBluetoothPower(next_state);
+            PlayShortClickBeep();
+            GetDisplay()->ShowNotification(next_state ? "BT: WLACZONY" : "BT: WYLACZONY", 2000);
         });
-
-        user_button_.OnLongPress([this]() { ToggleSilentMode(); });
-        user_button_.OnMultipleClick([this]() { ToggleSilentMode(); }, 3);
     }
 
 public:
     M5StackStickS3Board() :
         boot_button_(BOOT_BUTTON_GPIO),
-        user_button_(USER_BUTTON_GPIO),
-        display_(nullptr),
-        i2c_bus_(nullptr),
-        pmic_(nullptr) {
+        user_button_(USER_BUTTON_GPIO) {
+        setenv("TZ", "CET-1CEST,M3.5.0,M10.5.0/3", 1);
+        tzset();
+        LoadAlarmsFromNvs();
         InitializeI2c();
         InitializePm1();
-        InitializeIrTx();
         InitializeSpi();
         InitializeLcdDisplay();
-        InitializeButtons();
-        LoadAlarmsFromNvs();
+        InitializeIr();
         InitializeTools();
+        InitializeButtons();
         InitializeSystemTimer();
-        esp_wifi_set_ps(WIFI_PS_MIN_MODEM);
-        esp_wifi_set_max_tx_power(48);
         GetBacklight()->SetBrightness(45);
-    }
-
-    virtual AudioCodec* GetAudioCodec() override {
-        static Sticks3AudioCodec audio_codec(
-            i2c_bus_, I2C_NUM_0, AUDIO_INPUT_SAMPLE_RATE, AUDIO_OUTPUT_SAMPLE_RATE,
-            AUDIO_I2S_GPIO_MCLK, AUDIO_I2S_GPIO_BCLK, AUDIO_I2S_GPIO_WS, AUDIO_I2S_GPIO_DOUT, AUDIO_I2S_GPIO_DIN,
-            AUDIO_CODEC_GPIO_PA, AUDIO_CODEC_ES8311_ADDR, false);
-        return &audio_codec;
     }
 
     virtual Display* GetDisplay() override { return display_; }
 
+    virtual AudioCodec* GetAudioCodec() override {
+        static Sticks3AudioCodec audio_codec(
+            i2c_bus_, AUDIO_CODEC_I2C_PORT, AUDIO_INPUT_SAMPLE_RATE, AUDIO_OUTPUT_SAMPLE_RATE,
+            AUDIO_I2S_GPIO_MCLK, AUDIO_I2S_GPIO_BCLK, AUDIO_I2S_GPIO_WS, AUDIO_I2S_GPIO_DOUT, AUDIO_I2S_GPIO_DIN,
+            AUDIO_CODEC_PA_PIN, AUDIO_CODEC_ES8311_ADDR, true, false);
+        return &audio_codec;
+    }
+
     virtual Backlight* GetBacklight() override {
         static PwmBacklight backlight(DISPLAY_BACKLIGHT_PIN, DISPLAY_BACKLIGHT_OUTPUT_INVERT);
         return &backlight;
-    }
-
-    virtual bool GetBatteryLevel(int &level, bool& charging, bool& discharging) override {
-        if (!pmic_) return false;
-        uint16_t voltage_mv = 0;
-        if (pmic_->readVbat(&voltage_mv) != M5PM1_OK) return false;
-        int pm1_g0_level = pmic_->digitalRead(0);
-        if (pm1_g0_level < 0) return false;
-        charging = (pm1_g0_level == 0);
-        discharging = !charging;
-
-        const int BATTERY_MIN_VOLTAGE = 3000;
-        const int BATTERY_MAX_VOLTAGE = 4200;
-        if (voltage_mv < BATTERY_MIN_VOLTAGE) level = 0;
-        else if (voltage_mv > BATTERY_MAX_VOLTAGE) level = 100;
-        else level = ((voltage_mv - BATTERY_MIN_VOLTAGE) * 100) / (BATTERY_MAX_VOLTAGE - BATTERY_MIN_VOLTAGE);
-        return true;
     }
 };
 
