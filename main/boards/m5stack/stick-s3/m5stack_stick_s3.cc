@@ -1220,6 +1220,18 @@ public:
         InitializeSystemTimer();
         GetBacklight()->SetBrightness(45);
     }
+    virtual bool GetBatteryLevel(int& level, bool& charging, bool& discharging) override {
+        uint16_t mv = 0;
+        if (pmic_) pmic_->readVbat(&mv);
+        int pct = ((int)mv - 3300) * 100 / 880;
+        if (pct > 100) pct = 100;
+        if (pct < 0) pct = 0;
+        level = pct;
+        charging = (mv > 4180);
+        discharging = !charging;
+        return true;
+    }
+
 
     virtual Display* GetDisplay() override { return display_; }
 
