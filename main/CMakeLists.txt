@@ -1257,6 +1257,7 @@ idf_component_register(SRCS ${SOURCES}
                         http_parser
                         spi_flash
                         mbedtls
+                        esp_http_client
                         console
                         efuse
                         bt
