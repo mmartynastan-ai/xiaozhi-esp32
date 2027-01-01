@@ -680,7 +680,7 @@ private:
     void InitializeIr() {
         rmt_tx_channel_config_t tx_cfg = {};
         tx_cfg.gpio_num = GPIO_NUM_46;
-        tx_cfg.clk_source = RMT_CLK_SRC_DEFAULT;
+        tx_cfg.clk_src = RMT_CLK_SRC_DEFAULT;
         tx_cfg.resolution_hz = 1000000;
         tx_cfg.mem_block_symbols = 64;
         tx_cfg.trans_queue_depth = 4;
