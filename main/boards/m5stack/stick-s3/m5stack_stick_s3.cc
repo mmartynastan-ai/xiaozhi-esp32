@@ -424,11 +424,11 @@ private:
         ESP_ERROR_CHECK(i2c_new_master_bus(&i2c_bus_cfg, &i2c_bus_));
     }
 
-    void InitializePm1() {
+        void InitializePm1() {
         pmic_ = new M5PM1();
         pmic_->begin(i2c_bus_, M5PM1_DEFAULT_ADDR);
         pmic_->setChargeEnable(true);
-        pmic_->setBoostEnable(false);
+        pmic_->setBoostEnable(true);
         pmic_->pinMode(0, INPUT);
         pmic_->pinMode(2, OUTPUT);
         pmic_->gpioSetDrive(M5PM1_GPIO_NUM_2, M5PM1_GPIO_DRIVE_PUSHPULL);
@@ -437,7 +437,7 @@ private:
         pmic_->pinMode(3, OUTPUT);
         pmic_->gpioSetDrive(M5PM1_GPIO_NUM_3, M5PM1_GPIO_DRIVE_PUSHPULL);
         pmic_->digitalWrite(3, HIGH);
-        pmic_->setDoubleOffDisable(false);
+        pmic_->setDoubleOffDisable(true);
         vTaskDelay(pdMS_TO_TICKS(20));
     }
     void SetBluetoothPower(bool enable) {
@@ -524,8 +524,10 @@ private:
     }
     void UpdateTimerUiAndPowerSave() {
         keepalive_ticks_++;
-        if (keepalive_ticks_ >= 15 && pmic_) {
+        if (keepalive_ticks_ >= 5 && pmic_) {
             keepalive_ticks_ = 0;
+            uint16_t vbat_ping = 0;
+            pmic_->readVbat(&vbat_ping);
             pmic_->digitalWrite(2, HIGH);
             pmic_->digitalWrite(3, HIGH);
         }
@@ -651,11 +653,11 @@ private:
             if (idle_seconds_ == 8 && dim_level_ < 1) {
                 dim_level_ = 1;
                 GetBacklight()->SetBrightness(6);
-                esp_wifi_set_ps(bt_enabled_ ? WIFI_PS_MIN_MODEM : WIFI_PS_MAX_MODEM);
+                esp_wifi_set_ps(WIFI_PS_MIN_MODEM);
             } else if (idle_seconds_ >= 18 && dim_level_ < 2) {
                 dim_level_ = 2;
                 GetBacklight()->SetBrightness(0);
-                esp_wifi_set_ps(bt_enabled_ ? WIFI_PS_MIN_MODEM : WIFI_PS_MAX_MODEM);
+                esp_wifi_set_ps(WIFI_PS_MIN_MODEM);
             }
         } else {
             idle_seconds_ = 0;
